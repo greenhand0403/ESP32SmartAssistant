@@ -4,16 +4,16 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/i2s.h"
+#include "pcm_buffer.h"
+#include "audio_task.h"
 
 static constexpr i2s_port_t I2S_PORT = I2S_NUM_1;
 static constexpr int PIN_BCLK = 27; // 按实际硬件确认
 static constexpr int PIN_LRC = 26;
 static constexpr int PIN_DOUT = 25;
 
-static constexpr uint32_t SAMPLE_RATE = 16000;
-static constexpr float TONE_HZ = 400.0f;
-static constexpr float AMPLITUDE = 2000.0f;
-static constexpr uint32_t BLOCK_FRAMES = 160;
+static constexpr uint32_t SAMPLE_RATE = PCM_SAMPLE_RATE;
+
 static constexpr uint32_t DMA_COUNT = 8;
 static constexpr uint32_t DMA_FRAMES = 128;
 
@@ -87,39 +87,83 @@ static bool write_pcm(const int16_t *samples, size_t bytes)
     return true;
 }
 
-static bool play_tone()
+static bool play_stream()
 {
-    // 160 帧 × 2 声道，每次写 640 B
-    int16_t pcm[BLOCK_FRAMES * 2];
-    const uint32_t total_frames = SAMPLE_RATE; // 一秒
-
-    for (uint32_t base = 0; base < total_frames; base += BLOCK_FRAMES)
+    if (!audio_request_tone())
+        return false;
+        
+    // 预缓冲，先产生6个PCM块之后再开始播
+    const UBaseType_t prefill = 6;
+    uint32_t start = millis();
+    while (pcm_waiting_blocks() < prefill &&
+           millis() - start < 500)
     {
-        for (uint32_t i = 0; i < BLOCK_FRAMES; ++i)
+        vTaskDelay(1); // 让 AUDIO 执行，绝不能在高优先级任务中忙等
+    }
+    Serial.printf("[PLAY] Prefill: %u blocks\n",
+                  (unsigned)pcm_waiting_blocks());
+
+    PcmBlock block = {};
+    int16_t silence[PCM_BLOCK_FRAMES * PCM_CHANNELS] = {};
+    bool ok = true;
+    uint32_t consumed_frames = 0;
+    uint32_t last_log = millis();
+
+    uint32_t receive_timeouts = 0; // 空缓冲统计
+    while (1)
+    {
+        // if (!pcm_receive_block(block, portMAX_DELAY))
+        //     continue;
+        // 统计空缓冲
+        if (!pcm_receive_block(block, pdMS_TO_TICKS(10)))
         {
-            uint32_t n = base + i;
-            float angle = 2.0f * 3.14159265f * TONE_HZ * n / SAMPLE_RATE;
-            int16_t s = static_cast<int16_t>(AMPLITUDE * sinf(angle));
-            pcm[i * 2] = s;     // 左声道
-            pcm[i * 2 + 1] = s; // 右声道
+            ++receive_timeouts;
+            continue;
         }
 
-        if (!write_pcm(pcm, sizeof(pcm)))
-            return false;
+        if (block.frames == 0)
+            break; // 到达 EOF，而不是检测队列为空
+
+        if (block.frames > PCM_BLOCK_FRAMES)
+        {
+            ok = false;
+            continue;
+        }
+
+        if (ok)
+        {
+            size_t bytes = block.frames * PCM_CHANNELS * sizeof(int16_t);
+            if (!write_pcm(block.samples, bytes))
+                ok = false;
+            else
+                consumed_frames += block.frames;
+        }
+
+        if (millis() - last_log >= 500)
+        {
+            last_log = millis();
+            Serial.printf("[PLAY] Ring waiting: %u blocks\n",
+                          (unsigned)pcm_waiting_blocks());
+        }
     }
 
-    // 追加 80 ms 静音，超过当前约 64 ms 的 DMA 理论容量，
-    // 让最后的有效音频获得输出时间，再报告完成。
-    // 这不是所有格式/配置通用的精确硬件 drain API。
-    for (uint32_t i = 0; i < BLOCK_FRAMES * 2; ++i)
-        pcm[i] = 0;
+    // 即使 I2S 写入异常，也读完剩余数据直至 EOF，避免生产者
+    // 永远卡在满缓冲区；返回失败后由外层清空 DMA、报告 APP。
+    if (!ok)
+        return false;
 
-    for (int block = 0; block < 8; ++block)
+    Serial.printf("[PLAY] Receive timeouts: %u\n",
+                  (unsigned)receive_timeouts);
+
+    // 沿用阶段二的 80 ms 静音尾，等待有效音频离开 DMA。
+    for (int i = 0; i < 8; ++i)
     {
-        if (!write_pcm(pcm, sizeof(pcm)))
+        if (!write_pcm(silence, sizeof(silence)))
             return false;
     }
 
+    Serial.printf("[PLAY] Played frames: %u\n",
+                  (unsigned)consumed_frames);
     return true;
 }
 
@@ -131,7 +175,7 @@ static void play_task(void *pvParameters)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         Serial.println("[PLAY] Start tone");
-        bool ok = play_tone();
+        bool ok = play_stream();
         if (!ok)
             i2s_zero_dma_buffer(I2S_PORT);
 
