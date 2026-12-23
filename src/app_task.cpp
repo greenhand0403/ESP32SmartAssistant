@@ -2,11 +2,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
-
+#include "play_task.h"
 enum AppState
 {
     STATE_IDLE,
-    STATE_RECORDING
+    STATE_PLAYING
 };
 
 static QueueHandle_t app_event_queue = NULL;
@@ -27,17 +27,26 @@ static void app_task(void *pvParameters)
             case STATE_IDLE:
                 if (event == EVENT_BUTTON_PRESS)
                 {
-                    Serial.println("[APP] Start recording");
-                    state = STATE_RECORDING;
+                    if (play_request_tone())
+                    {
+                        state = STATE_PLAYING;
+                        Serial.println("[APP] Playing");
+                    }
+                    else
+                    {
+                        Serial.println("[APP] Play request failed");
+                    }
                 }
                 break;
 
-            case STATE_RECORDING:
-                if (event == EVENT_BUTTON_PRESS)
+            case STATE_PLAYING:
+                if (event == EVENT_PLAY_FINISHED ||
+                    event == EVENT_PLAY_FAILED)
                 {
-                    Serial.println("[APP] Stop recording");
                     state = STATE_IDLE;
+                    Serial.println("[APP] IDLE");
                 }
+                // 播放期间忽略重复按钮事件
                 break;
 
             default:
