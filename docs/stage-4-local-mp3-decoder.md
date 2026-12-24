@@ -592,3 +592,7 @@ git push origin main
 - [PlatformIO ESP32 文件系统上传](https://docs.platformio.org/en/latest/platforms/espressif32.html#uploading-files-to-file-system)
 
 本手册基于当前 main 分支和原项目的解码调用编写，尚未在实物板或你本地工具链完成编译/烧录验证。特别是实际安装库的底层解码器 API、栈需求和错误返回行为，应先通过实验 4.2 核实。当前只覆盖受控格式的单次播放，不是任意 MP3 文件播放器。
+
+## 思考题解答
+
+1、MP3压缩帧，里面是mp3格式数据；PCM采样帧，瞬时的声音数据，由位深、声道数决定的；PCM Ring buffer 我们软件上RTOS设置的数据块，用于任务之间传输声音数据；DMA数据块，给I2S驱动使用的，直接搬运到功放芯片播放的音频数据

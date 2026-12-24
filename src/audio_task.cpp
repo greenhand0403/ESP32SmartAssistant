@@ -1,7 +1,9 @@
 #include "audio_task.h"
 #include "pcm_buffer.h"
 #include <Arduino.h>
-#include <SPIFFS.h>
+// #include <SPIFFS.h>
+#include "mp3_buffer.h"
+#include "net_task.h"
 #include <stdlib.h>
 #include <string.h>
 #include "mp3_decoder/mp3_decoder.h"
@@ -18,11 +20,86 @@ static void send_block(const PcmBlock &block)
 }
 static constexpr size_t MP3_INPUT_BYTES = 4096;
 static constexpr size_t MP3_OUTPUT_SAMPLES = 1152 * 2;
+static void print_audio_memory(const char *tag)
+{
+    Serial.printf(
+        "[MEM] %s | StackMinFree=%u B | HeapFree=%u B\n",
+        tag,
+        (unsigned)uxTaskGetStackHighWaterMark(NULL),
+        (unsigned)ESP.getFreeHeap());
+}
 
-// 在实验 4.2 先只验证解码，4.3 再改为 true。
 static constexpr bool OUTPUT_PCM = true;
 
-static bool decode_mp3(File &file, uint8_t *input, int16_t *decoded)
+struct NetMp3Source
+{
+    Mp3Block pending = {};
+    size_t offset = 0;
+    bool eof = false;
+    bool failed = false;
+
+    // 为 decoder 输入窗补数据。可能跨多个 MP3 Ring Buffer 块。
+    // 保留只用了一部分的 pending，避免丢失后半块。
+    bool fill(uint8_t *input, size_t &valid, size_t capacity)
+    {
+        while (valid < capacity && !eof)
+        {
+            if (offset < pending.bytes)
+            {
+                size_t n = pending.bytes - offset;
+                if (n > capacity - valid)
+                    n = capacity - valid;
+
+                memcpy(input + valid, pending.data + offset, n);
+                valid += n;
+                offset += n;
+                continue;
+            }
+
+            Mp3Block b = {};
+            if (!mp3_receive_block(b, portMAX_DELAY))
+                continue;
+
+            if (b.bytes == 0)
+            {
+                eof = true;
+                break;
+            }
+            if (b.bytes == MP3_STREAM_ERROR || b.bytes > MP3_BLOCK_BYTES)
+            {
+                failed = true;
+                continue;
+            }
+
+            // 失败后不再提供有效数据，但继续收到 EOF。
+            if (failed)
+                continue;
+
+            pending = b;
+            offset = 0;
+        }
+        return !failed;
+    }
+
+    // 下游提前失败时，丢弃余量并消费直到 NET 的 EOF。
+    // 否则 NET 可能永远阻塞在满缓冲区。
+    void drain()
+    {
+        Mp3Block b = {};
+        while (!eof)
+        {
+            if (!mp3_receive_block(b, portMAX_DELAY))
+                continue;
+            if (b.bytes == 0)
+                eof = true;
+            else if (b.bytes == MP3_STREAM_ERROR)
+                failed = true;
+        }
+    }
+};
+
+static bool decode_mp3(NetMp3Source &source,
+                       uint8_t *input, int16_t *decoded)
 {
     size_t valid = 0;            // 输入窗内有效压缩字节
     uint32_t decoded_frames = 0; // PCM 采样帧数
@@ -32,16 +109,10 @@ static bool decode_mp3(File &file, uint8_t *input, int16_t *decoded)
 
     while (1)
     {
-        // 补满输入窗；保留之前尚未解码的压缩字节。
-        while (valid < MP3_INPUT_BYTES && file.available() > 0)
+        if (!source.fill(input, valid, MP3_INPUT_BYTES))
         {
-            size_t n = file.read(input + valid, MP3_INPUT_BYTES - valid);
-            if (n == 0 || n > MP3_INPUT_BYTES - valid)
-            {
-                Serial.println("[AUDIO] File read failed");
-                return false;
-            }
-            valid += n;
+            Serial.println("[AUDIO] Network source failed");
+            return false;
         }
 
         if (valid == 0)
@@ -139,54 +210,59 @@ static bool decode_mp3(File &file, uint8_t *input, int16_t *decoded)
                   (double)decoded_frames / PCM_SAMPLE_RATE);
     return true;
 }
-static bool play_local_mp3()
-{
-    File file = SPIFFS.open("/test2.mp3", FILE_READ);
-    if (!file)
-    {
-        Serial.println("[AUDIO] MP3 open failed");
-        return false;
-    }
 
-    // 大数组放 heap 而非 4096 字节 AUDIO 任务栈。
+static bool play_network_mp3()
+{
+    print_audio_memory("Before alloc");
+
     uint8_t *input = (uint8_t *)malloc(MP3_INPUT_BYTES);
     int16_t *decoded = (int16_t *)malloc(
         MP3_OUTPUT_SAMPLES * sizeof(int16_t));
 
     if (!input || !decoded)
     {
-        Serial.println("[AUDIO] Buffer malloc failed");
         free(input);
         free(decoded);
-        file.close();
         return false;
     }
 
     bool ok = false;
-    Serial.printf("[AUDIO] Heap before decoder: %u\n",
-                  (unsigned)ESP.getFreeHeap());
-
     if (MP3Decoder_AllocateBuffers())
     {
-        Serial.printf("[AUDIO] Heap with decoder: %u\n",
-                      (unsigned)ESP.getFreeHeap());
+        print_audio_memory("Decoder ready");
 
-        ok = decode_mp3(file, input, decoded);
+        // 先准备好 decoder，再启动网络，避免初始化失败后无人消费。
+        if (net_request_mp3())
+        {
+            // 调整压缩音频预缓冲，测试MP3缓冲块
+            // const UBaseType_t prefill = 8;
+            // uint32_t start = millis();
+            // while (mp3_waiting_blocks() < prefill &&
+            //        millis() - start < 5000)
+            // {
+            //     vTaskDelay(1);
+            // }
+            // Serial.printf("[AUDIO] MP3 prefill=%u blocks\n",
+            //               (unsigned)mp3_waiting_blocks());
+
+            NetMp3Source source;
+            ok = decode_mp3(source, input, decoded);
+            print_audio_memory("Decode finished");
+            // 无论解码是否成功，都确保消费完本次压缩流。
+            source.drain();
+            if (source.failed)
+                ok = false;
+        }
+
         MP3Decoder_FreeBuffers();
-    }
-    else
-    {
-        Serial.println("[AUDIO] MP3 decoder allocation failed");
     }
 
     free(input);
     free(decoded);
-    file.close();
-
-    Serial.printf("[AUDIO] Heap after cleanup: %u\n",
-                  (unsigned)ESP.getFreeHeap());
+    print_audio_memory("Cleanup finished");
     return ok;
 }
+
 static void audio_task(void *pvParameters)
 {
     while (1)
@@ -194,7 +270,7 @@ static void audio_task(void *pvParameters)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         Serial.println("[AUDIO] Start MP3 decode");
 
-        bool ok = play_local_mp3();
+        bool ok = play_network_mp3();
 
         PcmBlock marker = {};
         if (!ok)
@@ -202,7 +278,7 @@ static void audio_task(void *pvParameters)
             marker.frames = PCM_STREAM_ERROR;
             send_block(marker);
         }
-        marker.frames = 0;
+        marker.frames = 0;  // 代表 EOF, 告知消费者本次数据流到此结束
         send_block(marker); // 成功或失败都必须结束本次流
 
         Serial.printf("[AUDIO] EOF, ok=%d, stack watermark=%u\n",
@@ -214,7 +290,7 @@ static void audio_task(void *pvParameters)
 bool audio_task_init()
 {
     return xTaskCreatePinnedToCore(
-               audio_task, "AUDIO", 4096, NULL, 5, &audio_handle, 1) == pdPASS;
+               audio_task, "AUDIO", 8192, NULL, 5, &audio_handle, 1) == pdPASS;
 }
 
 bool audio_request_tone()

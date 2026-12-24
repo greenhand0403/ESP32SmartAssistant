@@ -54,6 +54,14 @@ http://192.168.1.100:8000/test.mp3
 
 不是 localhost，也不是 ESP32 自己的 IP。只在可信局域网测试，确保 TCP 8000 端口可达，不把服务器暴露到公网或关闭整个防火墙。
 
+测试日志：
+```
+[WIFI] status=3 IP=10.241.6.150
+[FS] total=896321 used=61244
+[FS] test.mp3: 60336 bytes
+[MAIN] System initialized
+```
+
 ### 2.2 保护个人 WiFi 密码
 
 新建 include/net_config.h，仅存在自己的本地工程中：
@@ -583,11 +591,122 @@ if (!net_task_init())
 [APP] IDLE
 ```
 
+实验进行到这里，我的日志报错了：
+```
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[NET] Start MP3 download
+[APP] Playing
+[PLAY] Prefill: 0 blocks
+[NET] HTTP=200 length=60336
+[MP3] rate=16000 channels=1 bits=16 samples/frame=576
+[NET] rx=8616/60336 ring=0 blocks
+[NET] complete=60336 B, elapsed=1651 ms, max gap~579 ms
+[NET] EOF ok=1
+Guru Meditation Error: Core  1 panic'ed (Unhandled debug exception). 
+Debug exception reason: Stack canary watchpoint triggered (AUDIO) 
+Core  1 register dump:
+PC      : 0x40148c66  PS      : 0x00060036  A0      : 0x8014e3b9  A1      : 0x3ffdea10  
+A2      : 0x402e2b02  A3      : 0x0c49ba5e  A4      : 0x00000002  A5      : 0x3ffdec50  
+A6      : 0x00000240  A7      : 0x00000046  A8      : 0x00000250  A9      : 0x3ffdea00  
+A10     : 0x00000000  A11     : 0x402e2b02  A12     : 0x0c49ba5e  A13     : 0x402e2b02  
+A14     : 0x00000003  A15     : 0x3fc1d4fd  SAR     : 0x00000004  EXCCAUSE: 0x00000001  
+EXCVADDR: 0x00000000  LBEG    : 0x4008a791  LEND    : 0x4008a7a1  LCOUNT  : 0xffffffff  
+
+
+Backtrace: 0x40148c63:0x3ffdea10 0x4014e3b6:0x3ffded20 0x4014e3f2:0x3ffdedb0 0x400dc82a:0x3ffdedf0 0x400d31c5:0x3ffdee90
+
+
+
+
+ELF file SHA256: 676cab98449f9b7f
+
+E (9074) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ets Jul 29 2019 12:21:46
+
+rst:0xc (SW_CPU_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:1184
+load:0x40078000,len:13232
+load:0x40080400,len:3028
+entry 0x400805e4
+E (364) esp_core_dump_flash: No core du枀�partition found!
+E (364) esp_core_dump_flash: No core dump partition found!
+[WIFI] status=3 IP=10.241.6.150
+[MAIN] System initialized
+```
+
 不应有音频输出。再把 OUTPUT_PCM=true，重新编译烧录。按键听到与你本地文件相同的声音；完成后按键能再次播放。
+
+改为true后再测试，有时候有声音，有时候失败无声音
+```
+[WIFI] status=3 IP=10.241.6.150
+[MAIN] System initialized
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[NET] Start MP3 download
+[APP] Playing
+[PLAY] Prefill: 0 blocks
+[NET] HTTP=200 length=60336
+[MP3] rate=16000 channels=1 bits=16 samples/frame=576
+
+***ERROR*** A stack overflow in task AUDIO has been detected.
+
+
+Backtrace: 0x400e8b81:0x3ffdec60 0x400e8be1:0x3ffdec90 0x400e9027:0x3ffded00 0x400838f1:0x3ffded50 0x40084b08:0x3ffded70 0x4008384d:0x3ffdee30 0x4008d87d:0x3ffdee50 0x40090e55:0x3ffdee70 0x4008f4a1:0x3ffdeef0 0x4008d98c:0x3ffdef20 0x4008d93c:0x00000000 |<-CORRUPTED
+
+
+
+
+ELF file SHA256: 6ba78f284d304ee7
+
+E (13176) esp_core_dump_flash: Core dump flash config is corrupted! CRC=0x7bd5c66f instead of 0x0
+Rebooting...
+ets Jul 29 2019 12:21:46
+
+rst:0xc (SW_CPU_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:1184
+load:0x40078000,len:13232
+load:0x40080400,len:3028
+entry 0x400805e4
+E (364) esp_core_dump_flash: No core du���partition found!
+E (364) esp_core_dump_flash: No core dump partition found!
+[WIFI] status=3 IP=10.241.6.150
+[MAIN] System initialized
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[NET] Start MP3 download
+[APP] Playing
+[PLAY] Prefill: 0 blocks
+[NET] HTTP=200 length=60336
+[MP3] rate=16000 channels=1 bits=16 samples/frame=576
+[PLAY] Ring waiting: 24 blocks
+[PLAY] Ring waiting: 24 blocks
+[PLAY] Ring waiting: 24 blocks
+[NET] rx=27648/60336 ring=16 blocks
+[PLAY] Ring waiting: 24 blocks
+[PLAY] Ring waiting: 24 blocks
+[NET] rx=31744/60336 ring=16 blocks
+[PLAY] Ring waiting: 24 blocks
+[PLAY] Ring waiting: 24 blocks
+[NET] rx=35840/60336 ring=16 blocks
+[PLAY] Ring waiting: 24 blocks
+```
 
 注意首次连接 WiFi 会有等待，PLAY 的 PCM 预缓冲仅等最多 500 ms，之后仍继续等待接收，期间会累计 receive_timeouts。整个首次连接和起播等待期间没有声音是正常现象。后续可将起播状态从 PLAYING 独立为 BUFFERING。
 
 本实验只验证固定有限流。解码失败时 AUDIO 仍然把压缩流消费到 EOF，因此错误恢复不即时（最长取决于文件及网络），但不会遗留满缓冲区；以后可引入会话取消与断点续传。
+
+通过增加 audio_task 的栈空间，解决了上述栈溢出问题。
 
 ## 6. 实验 5.5：弱网、缓冲水位与 HTTPS
 
@@ -626,6 +745,8 @@ Serial.printf("[AUDIO] MP3 prefill=%u blocks\n",
 
 比较相同供给条件下 8 与 12/16 块容量/门槛，避免同时改变多个变量。扩大容量不代表实际起播缓存增加。注意 RAM：一次只调一种缓存，记录 ESP.getFreeHeap 和最大连续可分配块（ESP-IDF heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)，需 include esp_heap_caps.h），为 TLS 留空间。
 
+TODO: 弱网测试的两处地方，我暂时不做了，先把全流程跑通，后续再调优
+
 ### 6.3 断网/服务器停机测试
 
 播放期间停止电脑 HTTP 服务器或暂时断开 WiFi。
@@ -640,7 +761,7 @@ APP: IDLE
 ```
 
 重新启动服务器，再按键应能重新建立 WiFi/HTTP 会话。当前策略是结束失败会话并允许下一次完整重试，不是无缝断点续播。对固定长度文件，不应在断开后按照已解码帧数直接拼接另一个请求；将来支持 Range 必须维护压缩文件偏移、服务器响应和解码状态。
-
+TODO: 尚未测试
 ### 6.4 进阶：HTTPS（最后做，HTTP 先稳定）
 
 在你自己控制或获准使用的 HTTPS 服务器上传同一个测试文件。确保直接 URL 返回 200 和 Content-Length，无重定向/压缩传输，证书主机名匹配；使用可信根 CA，不把 setInsecure() 当作生产方案。
@@ -670,17 +791,78 @@ return ok;
 ```
 
 上述替换 download_mp3() 中普通 WiFiClient 的配置，并在该函数内 WiFi 检查之后调用时间同步。NET_ROOT_CA 需自己配置；不要把这段代码与原来的 client/http 定义同时保留。HTTPS 握手可能比 HTTP耗时且消耗更多堆/栈，观察解码器与 TLS 并存时的空闲堆、最大连续空闲块，必要时先减小压缩 Ring Buffer 而不是盲目增加。HTTP/HTTPS 对比应尽量用相同文件、服务器、网络，实际结果受链路、服务器、TLS 与缓存背压影响。
-
+TODO: 前面只是本地网络的音乐文件播放测试，目前没有对比http网络下载音乐的情况
+没测试http的情况，直接测https，这个是URL填错时的日志
+```
+[WIFI] status=3 IP=10.241.6.150
+[MAIN] System initialized
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[MEM] Before alloc | StackMinFree=4840 B | HeapFree=149156 B
+[MEM] Decoder ready | StackMinFree=4060 B | HeapFree=117060 B
+[NET] Start MP3 download
+[APP] Playing
+[PLAY] Prefill: 0 blocks
+[ 46538][E][ssl_client.cpp:37] _handle_error(): [start_ssl_client():273]: (-80) UNKNOWN ERROR CODE (0050)
+[ 46538][E][WiFiClientSecure.cpp:144] connect(): start_ssl_client: -80
+[NET] HTTP=-1 length=-1
+[AUDIO] Network source failed
+[MEM] Decode finished | StackMinFree=4060 B | HeapFree=116008 B
+[MEM] Cleanup finished | StackMinFree=4060 B | HeapFree=148104 B
+[PLAY] Producer reported error
+[PLAY] Tone failed
+[AUDIO] EOF, ok=0, stack watermark=3784
+[NET] EOF ok=0
+[APP] IDLE
+```
+但是URL填对了还是一样报错
+```
+[WIFI] status=3 IP=10.241.6.150
+[MAIN] System initialized
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[MEM] Before alloc | StackMinFree=4840 B | HeapFree=149284 B
+[MEM] Decoder ready | StackMinFree=4060 B | HeapFree=117188 B
+[NET] Start MP3 download
+[APP] Playing
+[PLAY] Prefill: 0 blocks
+[AUDIO] Network source failed
+[MEM] Decode finished | StackMinFree=4060 B | HeapFree=116612 B
+[MEM] Cleanup finished | StackMinFree=4060 B | HeapFree=148700 B
+[PLAY] Producer reported error
+[PLAY] Tone failed
+[AUDIO] EOF, ok=0, stack watermark=3832
+[NET] EOF ok=0
+[APP] IDLE
+```
 ## 7. 思考题
 
 1. 为什么要在 NET 与 AUDIO 之间增加 MP3 Ring Buffer，而非在 AUDIO 与 PLAY 间再放一份 PCM Ring Buffer？
+我的回答
+MP3 Ring Buffer 是为了缓解网络速度波动的问题，吸收一部分网络延迟，避免播放卡顿
+PCM Ring Buffer 是第二层缓冲，提前存储一些音频数据，吸收解码器解码的速度波动，避免播放卡顿
 2. 32 kbps MP3 和 16 kHz/16 bit/双声道 PCM，同样 16 KB 的有效数据分别能缓存多长时间？
+我的回答
+32kbps MP3 16KB就代表0.5s缓冲，双声道 PCM 的话，1s有 16k * 2 * 16 / 8 = 16*4 kb,16KB就只能缓冲0.25s
 3. available()==0、连接断开、Content-Length 收满分别意味着什么？
+我的回答
+意味着网络音频文件传输完毕？
 4. HTTP Content-Length 已收满，为什么 AUDIO、PLAY 不一定已经完成？
+我的回答
+因为后续播放流程，还有mp3解码、转换为PCM ring buffer块发送给DMA任务去播放
 5. 网络故障为何需要两层 ERROR+EOF？如果 AUDIO 解码失败，为什么要 drain MP3 Ring Buffer？
+我的回答
+一层代表传输故障中断ERROR，一层代表音频传输正常结束EOF
+因为有其他任务依赖这个 audio 解码的动作，不管是否成功完成解码，最终 audio 都要释放内存，让其他任务继续收尾执行后续动作
 6. 如果下载速度时快时慢但长期平均大于 4 KB/s，如何减轻卡顿？长期低于 4 KB/s 又有什么不同？
+我的回答
+长期低速？不知道如何解决
 7. 为什么 HTTPS 可能比 HTTP 更占内存？如何判断是 TLS 连接问题、网络供给不足、还是解码/任务调度瓶颈？
-
+我的回答
+因为https有一些中间机制要耗时间
+程序日志可以打时间戳标记一下，是哪一个环节占用了较多的时间导致延迟卡顿
 ## 8. 验收与提交
 
 - [ ] WiFi 连接、局域网 HTTP 200、Content-Length 与文件大小一致。

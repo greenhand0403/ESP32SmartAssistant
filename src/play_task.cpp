@@ -120,9 +120,10 @@ static bool play_stream()
             ++receive_timeouts;
             continue;
         }
-
+        // 告知消费者本次数据流到此结束
         if (block.frames == 0)
             break; // 到达 EOF，而不是检测队列为空
+            
         // 处理生产者出错的情况
         if (block.frames == PCM_STREAM_ERROR)
         {
