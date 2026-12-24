@@ -123,6 +123,13 @@ static bool play_stream()
 
         if (block.frames == 0)
             break; // 到达 EOF，而不是检测队列为空
+        // 处理生产者出错的情况
+        if (block.frames == PCM_STREAM_ERROR)
+        {
+            Serial.println("[PLAY] Producer reported error");
+            ok = false;
+            continue; // 仍然接收 EOF，保持下一次播放时缓冲区为空
+        }
 
         if (block.frames > PCM_BLOCK_FRAMES)
         {

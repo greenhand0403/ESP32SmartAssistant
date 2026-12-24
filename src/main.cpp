@@ -4,10 +4,29 @@
 #include "play_task.h"
 #include "pcm_buffer.h"
 #include "audio_task.h"
+#include <SPIFFS.h>
 
 void setup()
 {
     Serial.begin(115200);
+    delay(500);
+    if (!SPIFFS.begin(false))
+    {
+        Serial.println("[MAIN] SPIFFS mount failed");
+        return;
+    }
+    Serial.printf("[FS] total=%u used=%u\n",
+                  (unsigned)SPIFFS.totalBytes(),
+                  (unsigned)SPIFFS.usedBytes());
+
+    File f = SPIFFS.open("/test.mp3", FILE_READ);
+    if (!f)
+    {
+        Serial.println("[FS] test.mp3 not found");
+        return;
+    }
+    Serial.printf("[FS] test.mp3: %u bytes\n", (unsigned)f.size());
+    f.close();
 
     if (!pcm_buffer_init())
     {
@@ -34,19 +53,6 @@ void setup()
         Serial.println("[MAIN] INPUT init failed");
         return;
     }
-    PcmBlock a = {};
-    PcmBlock b = {};
-    a.frames = b.frames = 1;
-    a.samples[0] = 111;
-    b.samples[0] = 222;
-    pcm_send_block(a, 0);
-    pcm_send_block(b, 0);
-    Serial.printf("Waiting: %u\n", (unsigned)pcm_waiting_blocks());
-    if (pcm_receive_block(a, 0))
-        Serial.println(a.samples[0]);
-    if (pcm_receive_block(b, 0))
-        Serial.println(b.samples[0]);
-    Serial.printf("Waiting: %u\n", (unsigned)pcm_waiting_blocks());
 
     Serial.println("[MAIN] System initialized");
     

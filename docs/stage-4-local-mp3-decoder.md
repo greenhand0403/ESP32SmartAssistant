@@ -128,6 +128,13 @@ SPIFFS.begin(false) 表示挂载失败时不自动格式化，避免误删文件
 
 完成后，SPIFFS 初始化仍保留，文件检查可保留作为本阶段自检。先烧录并确认文件大小正常，再继续解码。
 
+此时得到的日志是
+```
+[FS] total=896321 used=20582
+[FS] test.mp3: 20304 bytes
+[MAIN] System initialized
+```
+
 ## 3. 实验 4.2：理解 MP3 解码器
 
 ### 3.1 MP3 帧与 PCM 帧不是同一个概念
@@ -449,6 +456,24 @@ static void audio_task(void *pvParameters)
 [PLAY] Finish tone
 [APP] IDLE
 ```
+我观察到的日志是这样的
+```
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[AUDIO] Heap before decoder: 256900
+[AUDIO] Heap with decoder: 233540
+[MP3] rate=16000 channels=1 bits=16 samples/frame=576
+[APP] Playing
+[MP3] frames=141, compressed=20304 B, PCM frames=81216, duration=5.08 s
+[AUDIO] Heap after cleanup: 269724
+[AUDIO] EOF, ok=1, stack watermark=1568
+[PLAY] Prefill: 1 blocks
+[PLAY] Receive timeouts: 0
+[PLAY] Played frames: 0
+[PLAY] Finish tone
+[APP] IDLE
+```
 
 prefill 仍有最长 500 ms 等待，dry run 只送 EOF，因此可能等待到超时才读取 EOF，这是此临时诊断模式的预期。解码输出计数应接近 80,000 个单声道 PCM 采样帧，受编码延迟和填充影响，不要求精确 80000。不是 80,000 个 MP3 压缩帧。
 
@@ -501,6 +526,22 @@ ffmpeg -i "input.mp3" -t 15 -ac 1 -ar 16000 -c:a libmp3lame -b:a 32k -write_xing
 | 重复播放 | 同一文件连续播放 5 次 | 不出现任务卡死、持续内存下降或声道异常 |
 
 注意：如果先在 setup() 中检查固定路径 /test.mp3 并 return，在启动时缺少这个文件将无法进入交互测试。测试 AUDIO 自身的文件错误时应临时改变 AUDIO 内部文件路径，而不是删除 setup 自检所需的文件。
+
+测试日志如下：
+```
+[INPUT] Button pressed
+[PLAY] Start tone
+[AUDIO] Start MP3 decode
+[AUDIO] Heap before decoder: 260788
+[AUDIO] Heap with decoder: 237428
+[AUDIO] Heap after cleanup: 269996
+[AUDIO] EOF, ok=0, stack watermark=1632
+[APP] Playing
+[PLAY] Prefill: 2 blocks
+[PLAY] Producer reported error
+[PLAY] Tone failed
+[APP] IDLE
+```
 
 ## 6. 典型问题排查
 

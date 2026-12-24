@@ -6,6 +6,7 @@ constexpr uint32_t PCM_SAMPLE_RATE = 16000;
 constexpr uint32_t PCM_CHANNELS = 2;
 constexpr uint32_t PCM_BLOCK_FRAMES = 160;
 constexpr uint32_t PCM_RING_BLOCKS = 24;
+constexpr uint16_t PCM_STREAM_ERROR = UINT16_MAX;
 
 struct PcmBlock
 {
