@@ -762,6 +762,108 @@ APP: IDLE
 
 重新启动服务器，再按键应能重新建立 WiFi/HTTP 会话。当前策略是结束失败会话并允许下一次完整重试，不是无缝断点续播。对固定长度文件，不应在断开后按照已解码帧数直接拼接另一个请求；将来支持 Range 必须维护压缩文件偏移、服务器响应和解码状态。
 TODO: 尚未测试
+
+### 6.3a 云端 HTTP 不稳定：先隔离网络问题（2026-12-24 补充）
+
+基于提交 `7011ffb` 和本次 8 次按键日志：4 次 GET 返回 -11（读取响应超时），1 次 HTTP 200 但只收到 4756 B 后提前断开，1 次 WiFi 重连超时，2 次完整下载并解码（60336 B、419 MP3 帧、241344 PCM 帧）。成功两次响应体接收分别耗时 9484/9628 ms，观测最大 gap 57/715 ms，PLAY receive_timeouts 14/35。两个 Ring 多次同时满（16/24 块），随后 NET 每秒约增加 4096 B，是消费者限速形成的背压，不是纯网络测速。AUDIO 最小剩余栈 3624 B，尚无新的栈溢出证据。关闭 WiFi 省电未消除问题。
+
+**判断：** HTTP 200 不是完整下载成功的保证；良好的开始并不保证后续不会掉线。当前先定位 WiFi/TCP/HTTP，不改解码器和播放参数。WiFi timeout 表明某次请求前未连接且重连未成功，但不能推断所有 -11 都由 WiFi 断开造成。每次 `download_mp3()` 创建新的 WiFiClient/HTTPClient，`setReuse(false)` 后没有跨播放的连接复用；第一次成功并不自动让下次成功。无复位日志也不能完全排除电源瞬态问题。
+
+#### 6.3a-1 记录 WiFi 事件和 GET 时间（首做）
+
+在 main.cpp 的 include 之后、setup() 之前新增：
+
+```cpp
+static void wifi_event(WiFiEvent_t event, WiFiEventInfo_t info)
+{
+    switch (event)
+    {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+        Serial.printf("[%lu][WIFI] STA connected\n",
+                      (unsigned long)millis());
+        break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+        Serial.printf("[%lu][WIFI] Got IP\n",
+                      (unsigned long)millis());
+        break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+        Serial.printf("[%lu][WIFI] Disconnected reason=%u\n",
+                      (unsigned long)millis(),
+                      (unsigned)info.wifi_sta_disconnected.reason);
+        break;
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+        Serial.printf("[%lu][WIFI] Lost IP\n",
+                      (unsigned long)millis());
+        break;
+    default:
+        break;
+    }
+}
+```
+
+在 setup() 的 Serial.begin() 之后、WiFi.mode()/WiFi.begin() 之前注册一次 `WiFi.onEvent(wifi_event);`。事件回调运行在另一任务上下文，仅做简短日志，不在其中阻塞、下载或重复 WiFi.begin()。
+
+在 net_task.cpp 的 ensure_wifi() 开头打印：
+
+```cpp
+Serial.printf("[%lu][NET] WiFi check status=%d RSSI=%d IP=%s\n",
+              (unsigned long)millis(), (int)WiFi.status(),
+              (int)WiFi.RSSI(), WiFi.localIP().toString().c_str());
+```
+
+在其 15 s 超时分支也打印 WiFi.status()；未连接时 RSSI 不作为有效信号强度。当前 main.cpp 在上电连接一次，NET 在请求时检测/重连；暂时保留以复现，最终让 NET 统一管理连接，避免多个上下文同时操作连接。
+
+在 download_body() 中保留 HTTP/1.1、setReuse(false)、两个 5000 ms 超时不变，将 GET 与原打印替换为：
+
+```cpp
+uint32_t get_start = millis();
+Serial.printf("[%lu][NET] GET begin\n", (unsigned long)get_start);
+int code = http.GET();
+int length = http.getSize();
+Serial.printf("[%lu][NET] HTTP=%d length=%d GET elapsed=%lu ms wifi=%d RSSI=%d\n",
+              (unsigned long)millis(), code, length,
+              (unsigned long)(millis() - get_start),
+              (int)WiFi.status(), (int)WiFi.RSSI());
+if (code < 0)
+    Serial.printf("[NET] GET error=%s\n",
+                  HTTPClient::errorToString(code).c_str());
+```
+
+保留其后对 code/length、编码和 getStreamPtr() 的检查。将 while 中的 `int n = stream->read(...)` 改成 `n = stream->read(...)`，在每轮 `int available = stream->available();` 之后新增 `int n = -999;`（未调用 read 的标志）。周期日志替换为：
+
+```cpp
+Serial.printf("[%lu][NET] rx=%d/%d ring=%u avail=%d read=%d conn=%d wifi=%d RSSI=%d noData=%lu ms pending=%u\n",
+              (unsigned long)millis(), length - remaining, length,
+              (unsigned)mp3_waiting_blocks(), available, n,
+              (int)http.connected(), (int)WiFi.status(), (int)WiFi.RSSI(),
+              (unsigned long)(millis() - last_data), (unsigned)block.bytes);
+```
+
+仍保留原每 1000 ms 打印条件。循环底部改为 `if (available <= 0 || n <= 0) vTaskDelay(1);`。在提前断开和 no-data 超时日志里也附加 millis()/WiFi.status()。avail/read 是当轮瞬时值，n=-999 不是底层错误。断线 reason 200（beacon timeout）、201（未找到 AP）、202（认证失败）、203（关联失败）、204（握手超时）等可参考 [ESP-IDF 4.4 WiFi reason code](https://docs.espressif.com/projects/esp-idf/en/v4.4.2/esp32/api-guides/wifi.html)。理由码是线索，不等于硬件或路由器的最终根因。
+
+#### 6.3a-2 控制变量对照测试
+
+保持相同 MP3、HTTP/1.1、任务优先级、缓冲容量和供电；每组至少 5 次（建议 10 次），每次回到 IDLE 再触发，记录首次与后续结果、GET 耗时、完整字节、WiFi 事件及听感。
+
+| 组别 | 网络和文件 | 目的 |
+| --- | --- | --- |
+| A | 当前 WiFi + 局域网 HTTP 文件 | 复核基础链路与代码 |
+| B | 当前 WiFi + 云端 HTTP 文件 | 复现问题 |
+| C | 手机 2.4 GHz 热点 + 同一云端 HTTP 文件 | 更换 AP/外网出口，排除原网络相关因素 |
+| D | 当前 WiFi + 云端 + OUTPUT_PCM=false | 不发送 PCM，减小输出负载，检查问题是否仍存在 |
+
+手机热点若稳定而原网络不稳定，优先检查原 AP、拥塞和网络出口；若两者都失败，用另一块 ESP32、可靠 USB 电源/短线逐项比较，必要时示波器测板上 3.3 V/5 V（共地、注意探头接法），检查 WiFi 收发时瞬态跌落。不要因无 brownout 日志就判定供电一定没问题。电脑在同一网络可用 curl.exe --noproxy "*" --http1.1 -v --max-time 30 -o NUL "http://你的域名/test.mp3"（Mac 用 curl 与 /dev/null），确认确实 HTTP、无跳转、实际下载完整，而不只是浏览器打开成功。
+
+进一步隔离：如果需要，仅临时在 download_body() 的完整块发送点将 send_mp3(block) 跳过、保留计数和 block.bytes=0，测试 NET 接收完整文件是否稳定，外层仍发 ERROR/EOF；此时 AUDIO 因无 MP3 数据而失败属预期，只看 NET complete/EOF。它去掉 Ring 背压但仍保留解码器初始化；更严格的纯网络对照可另建最小 WiFi+HTTP 工程，不启动音频任务。测试后恢复发送，不要把此模式当播放功能。
+
+#### 6.3a-3 确认网络以后再改恢复策略
+
+* 若 WiFi 保持连接但 GET 经常 -11，先把 `http.setTimeout(5000)` 单独提高至 10000（或 15000）作为对照，不改 connect timeout/body timeout；它只增加等响应时间，不代表网络修好。
+* 之后可给**尚未向 MP3 Ring 提交任何有效数据块**的暂时性连接/GET 失败加有限重试（总计 2–3 次，间隔约 500–1000 ms，新的 client/http 并 http.end()）；重试在 NET 内部完成，最终只发一组 ERROR+EOF 或成功 EOF。不要重试永久 HTTP 错误（如 404）或证书失败。已有有效块交给 AUDIO 后，不允许直接从文件开头重新拼接；要结束当前会话，未来才做完整会话重启或校验 Range 恢复。
+* 当请求和下载基本稳定后，回到 6.2 测试 MP3 预缓冲 8、12 块（容量 16 不变），再优化 PLAY 的 6 块/500 ms。更稳健方案区分 BUFFERING 与 PLAYING，并按需补足完整 MP3 帧而不是每次必须补满 4096 B；当前代码在剩余数据足够解一帧时也可能阻塞在 fill，待网络诊断后再改。预缓冲和重缓冲不能修复 GET、WiFi 连接失败或长期低吞吐。
+
+建议验收：同一云端文件连续 10 次请求均能完整收满 60336 B，解码 419 帧/241344 个 PCM 帧且听感连续；记录失败时准确的分层原因，若测试中仍失败则保留诊断结果、不宣称修复。该目标是本实验基准，不是生产可靠性认证。现阶段不调整 HTTPS，暂不改应用源码，仅提供可逐步执行的实验步骤。
+
 ### 6.4 进阶：HTTPS（最后做，HTTP 先稳定）
 
 在你自己控制或获准使用的 HTTPS 服务器上传同一个测试文件。确保直接 URL 返回 200 和 Content-Length，无重定向/压缩传输，证书主机名匹配；使用可信根 CA，不把 setInsecure() 当作生产方案。
@@ -843,26 +945,47 @@ TODO: 前面只是本地网络的音乐文件播放测试，目前没有对比ht
 我的回答
 MP3 Ring Buffer 是为了缓解网络速度波动的问题，吸收一部分网络延迟，避免播放卡顿
 PCM Ring Buffer 是第二层缓冲，提前存储一些音频数据，吸收解码器解码的速度波动，避免播放卡顿
+
+**参考解答：** 正确。NET→AUDIO 的 MP3 缓冲隔离网络突发与解码需求；AUDIO→PLAY 的 PCM 缓冲吸收解码和调度抖动，使 I2S 按固定采样率输出。32 kbps 压缩音频为 4000 B/s，双声道 PCM 为 64000 B/s，同样内存保存 MP3 的时长约是 PCM 的 16 倍。对应 `net_task.cpp::send_mp3`、`audio_task.cpp::NetMp3Source::fill/send_block` 和 `play_task.cpp::write_pcm`。
+
 2. 32 kbps MP3 和 16 kHz/16 bit/双声道 PCM，同样 16 KB 的有效数据分别能缓存多长时间？
 我的回答
 32kbps MP3 16KB就代表0.5s缓冲，双声道 PCM 的话，1s有 16k * 2 * 16 / 8 = 16*4 kb,16KB就只能缓冲0.25s
+
+**参考解答：** PCM 算对了，MP3 把 bit 与 byte 混淆了。32 kbps÷8=4000 B/s；16 kHz×2 声道×16 bit÷8=64000 B/s。如果 16 KB=16000 B，分别为 4 s、0.25 s；本工程实际以 16 KiB=16384 B 计，分别为 4.096 s、0.256 s。PCM Ring 实际为 24×160 帧=240 ms，而不是整 16 KiB。以上均是假设缓存全部装满有效数据，不计元数据。
+
 3. available()==0、连接断开、Content-Length 收满分别意味着什么？
 我的回答
 意味着网络音频文件传输完毕？
+
+**参考解答：** 三者不同。`available()==0` 只代表此刻没有可读字节，可能下一刻又有数据，需让出 CPU；连接断开时仍可能有已接收的缓存，若缓存读尽且 `remaining>0` 则传输失败；只有有效响应体字节数达到约定的 Content-Length，即 `remaining==0`，才是本实验的 NET 成功条件。对应 `download_body()` 的 while、read、connected、无数据超时及最终 return true。
+
 4. HTTP Content-Length 已收满，为什么 AUDIO、PLAY 不一定已经完成？
 我的回答
 因为后续播放流程，还有mp3解码、转换为PCM ring buffer块发送给DMA任务去播放
+
+**参考解答：** 正确。NET 完成只代表已经收到并提交全部压缩数据。此时压缩 Ring、pending、输入窗口、PCM Ring 与 DMA 都可能还有数据。NET 发送 MP3 EOF 后，AUDIO 必须解码剩余数据并送末块 PCM 与 PCM EOF；PLAY 读到 PCM EOF 后写入静音尾以排空有效音频，才向 APP 报告完成。日志中的 EOF ok=1 不等于扬声器已播放结束。
+
 5. 网络故障为何需要两层 ERROR+EOF？如果 AUDIO 解码失败，为什么要 drain MP3 Ring Buffer？
 我的回答
 一层代表传输故障中断ERROR，一层代表音频传输正常结束EOF
 因为有其他任务依赖这个 audio 解码的动作，不管是否成功完成解码，最终 audio 都要释放内存，让其他任务继续收尾执行后续动作
+
+**参考解答：** ERROR 和 EOF 不是互斥的成功/失败通知：ERROR 代表本次会话失败，EOF 代表本次数据流结束（成功或失败都必须发）。NET 失败时 `MP3_STREAM_ERROR→MP3 EOF`，AUDIO 读到错误后 `PCM_STREAM_ERROR→PCM EOF`，PLAY 最终向 APP 报告失败。两级标记分别属于两条 FIFO，不能跨过中间层直接通知。AUDIO 提前解码失败时 `source.drain()` 必须继续消费/丢弃剩余 MP3 直到 EOF，否则 NET 可能永久阻塞在满 Ring 的 `send_mp3(portMAX_DELAY)`，导致本次会话无法正确收尾。释放内存是另一项必要清理。
+
 6. 如果下载速度时快时慢但长期平均大于 4 KB/s，如何减轻卡顿？长期低于 4 KB/s 又有什么不同？
 我的回答
 长期低速？不知道如何解决
+
+**参考解答：** 长期平均供给大于 4000 B/s 时，可通过 MP3 预缓冲、容量与门槛合理匹配、低水位暂停/高水位恢复、按需补解码输入窗吸收有限波动；必要时评估弱网重试。长期平均低于 4000 B/s 时，任何有限缓存都会耗尽；增大缓存只推迟卡顿。可降低音频码率（服务器提供较低码率版本）、改善链路、提前下载整个有限文件到存储后播放，或接受中途停顿。不能靠提高 PLAY 优先级让网络产生更多数据。
+
 7. 为什么 HTTPS 可能比 HTTP 更占内存？如何判断是 TLS 连接问题、网络供给不足、还是解码/任务调度瓶颈？
 我的回答
 因为https有一些中间机制要耗时间
 程序日志可以打时间戳标记一下，是哪一个环节占用了较多的时间导致延迟卡顿
+
+**参考解答：** 对。HTTPS 除 TCP 外还有 TLS 握手、证书链解析与验证、加解密状态和收发缓冲；这些同时占用堆、栈和 CPU。分阶段记录 WiFi 事件、GET/握手返回与耗时、HeapFree、最大连续空闲块、StackMinFree、接收字节及间隔、双 Ring 水位、解码和播放帧数。若 GET 尚未成功，先排查连接/证书/时间/握手；GET 成功但 MP3 Ring 持续空且 NET 无数据，是上游供给问题的证据；MP3 Ring 有积压而 PCM Ring 长期空，才优先看解码/调度；PCM Ring 满而播放异常则检查 I2S。背压导致的 NET 阻塞不是网络速度慢；仅凭总耗时或一次 HeapFree 无法定因。
+
 ## 8. 验收与提交
 
 - [ ] WiFi 连接、局域网 HTTP 200、Content-Length 与文件大小一致。
