@@ -1,8 +1,10 @@
 #pragma once
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
-
+// net_task 每次读 1024B 大小的块数据
 constexpr size_t MP3_BLOCK_BYTES = 1024;
+// 一共有 16 个用于 MP3 网络数据的缓冲块，一共是 16 * 1024B 大小
+// 如果是 32kbps 的音频，则速度为 32k/8=4kB/s，16kB 缓冲大小就能缓冲 4s 音频
 constexpr size_t MP3_RING_BLOCKS = 16;
 constexpr uint16_t MP3_STREAM_ERROR = UINT16_MAX;
 

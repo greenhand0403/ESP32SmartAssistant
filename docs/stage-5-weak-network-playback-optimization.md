@@ -8,7 +8,7 @@
 - ESP32 当前小文件 HTTPS 三次均成功：60336 B、419 MP3 帧、241344 PCM 采样帧、15.08 s；GET 耗时 5304/4248/4331 ms，响应体耗时 10226/9714/9793 ms。NET 后半程受满 Ring 的背压影响，不能当作裸网络带宽。
 - 1,102,032 B 文件的八次 HTTP 200 后立即失败，源码中 NET_MAX_FILE=512*1024 直接拒绝了该长度；不是 RAM 必须容纳整个文件。第一次请求没有 GET begin，另查 NTP/HTTP begin。
 - 上电 WiFi reason=201/202 后又连接并取得 IP；未证明每次下载失败由该事件造成。
-- 不增加任务栈、不换引脚、保持 NET=4、AUDIO=5、PLAY=6、APP=3、INPUT=2，应用任务仍绑定 Core 1。保留合法 CA 验证，不使用 setInsecure()；真实网络密钥/URL 配置不提交。
+- 不增加任务栈、不换引脚、保持任务优先级 NET=4、AUDIO=5、PLAY=6、APP=3、INPUT=2，应用任务仍绑定 Core 1。保留合法 CA 验证，不使用 setInsecure()；真实网络密钥/URL 配置不提交。
 
 | 步骤 | 修改位置 | 目标 |
 | --- | --- | --- |
@@ -54,6 +54,14 @@ if (length > NET_MAX_FILE)
 
 ```bash
 ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,bit_rate -of default=noprint_wrappers=1 test-long.mp3
+```
+
+自检结果如下：
+```
+codec_name=mp3
+sample_rate=16000
+channels=1
+bit_rate=32000
 ```
 
 若需要，按原阶段四既有转码流程制成 16 kHz、mono、32 kbps CBR、无 ID3/Xing 的测试文件；不要直接把任意 44.1 kHz/双声道/VBR 音乐交给本阶段固定格式解码器。若 1,102,032 B 全部为无标签的 144 B 帧，预期 7653 帧、4,408,128 PCM 帧、275.508 s（仅在该格式确认后成立）。
@@ -114,6 +122,8 @@ if (!http.begin(client, NET_MP3_URL))
 2. 再播放 1,102,032 B 文件，从 HTTP 200 后观察是否开始 rx 计数。若格式错误，先修测试文件，不立即修改解码器。
 3. 完整播放需约四分半（若全文件为上述 32 kbps 格式）。若中途网络超时，应该回到 IDLE；观察 HeapFree 和 StackMinFree，而不是认为需要 1 MB RAM。
 4. 小文件/大文件均保留成功和失败日志。后续实验先回到 60336 B 基准文件。
+
+基本功能正常，日志太长了不贴出来了
 
 ## 2. 实验 5.7：起播前的有限重试
 

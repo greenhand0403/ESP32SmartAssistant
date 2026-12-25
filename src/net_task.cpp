@@ -11,7 +11,7 @@
 static TaskHandle_t net_handle = NULL;
 static constexpr uint32_t NET_NO_DATA_MS = 10000;
 static constexpr uint32_t NET_TEST_DELAY_MS = 0; // 人为降低压缩数据供给速度，用于弱网测试
-static constexpr int NET_MAX_FILE = 512 * 1024;
+static constexpr int NET_MAX_FILE = 8 * 1024 * 1024;
 
 static bool ensure_wifi()
 {
@@ -30,7 +30,7 @@ static bool ensure_wifi()
     {
         if (millis() - start >= 15000)
         {
-            Serial.printf("[NET] WiFi timeout check status=%d\n",(int)WiFi.status());
+            Serial.printf("[NET] WiFi timeout check status=%d\n", (int)WiFi.status());
             return false;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -59,7 +59,7 @@ static bool download_body(HTTPClient &http)
     Serial.printf("[%lu][NET] GET begin\n", millis());
     int code = http.GET();
     int length = http.getSize();
-    
+
     Serial.printf(
         "[%lu][NET] HTTP=%d length=%d "
         "GET elapsed=%lu ms wifi=%d RSSI=%d\n",
@@ -76,8 +76,24 @@ static bool download_body(HTTPClient &http)
                       HTTPClient::errorToString(code).c_str());
     }
 
-    if (code != HTTP_CODE_OK || length <= 0 || length > NET_MAX_FILE)
+    if (code != HTTP_CODE_OK)
+    {
+        Serial.printf("[NET] HTTP request failed: %d\n", code);
         return false;
+    }
+
+    if (length <= 0)
+    {
+        Serial.println("[NET] Invalid Content-Length");
+        return false;
+    }
+
+    if (length > NET_MAX_FILE)
+    {
+        Serial.printf("[NET] File too large: %d > %d\n",
+                      length, NET_MAX_FILE);
+        return false;
+    }
 
     // 本阶段只处理已知 Content-Length 的 identity 响应体。
     // getStreamPtr() 直接访问底层流，不能假定它会去掉 chunk framing。
@@ -170,9 +186,35 @@ static bool download_body(HTTPClient &http)
     return true;
 }
 
+static bool ensure_clock()
+{
+    if (time(nullptr) >= 1700000000)
+    {
+        Serial.println("[NET] Clock already set");
+        return true;
+    }
+
+    uint32_t start = millis();
+    Serial.println("[NET] NTP begin");
+    configTime(0, 0, "pool.ntp.org");
+    while (time(nullptr) < 1700000000 &&
+           millis() - start < 15000)
+    {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    bool ok = time(nullptr) >= 1700000000;
+    Serial.printf("[NET] NTP ok=%d elapsed=%lu ms\n",
+                  (int)ok, (unsigned long)(millis() - start));
+    return ok;
+}
+
 static bool download_mp3()
 {
     if (!ensure_wifi())
+        return false;
+    // 同步时间
+    if (!ensure_clock())
         return false;
     // HTTP
     // WiFiClient client;
@@ -181,18 +223,15 @@ static bool download_mp3()
     //     return false;
     // HTTPS
     // WiFi 成功后，在 NET 上执行一次：
-    configTime(0, 0, "pool.ntp.org");
-    uint32_t t0 = millis();
-    while (time(nullptr) < 1700000000 && millis() - t0 < 15000)
-        vTaskDelay(pdMS_TO_TICKS(200));
-    if (time(nullptr) < 1700000000)
-        return false; // 位于 download_mp3() 内，外层会送 ERROR+EOF
 
     WiFiClientSecure client;
     client.setCACert(NET_ROOT_CA);
     HTTPClient http;
     if (!http.begin(client, NET_MP3_URL))
+    {
+        Serial.println("[NET] HTTP begin failed");
         return false;
+    }
     // 下载音乐文件
     bool ok = download_body(http);
     http.end();

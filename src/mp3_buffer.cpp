@@ -1,7 +1,7 @@
 #include "mp3_buffer.h"
 #include "freertos/ringbuf.h"
 #include <string.h>
-
+// 缓冲区不是让网络恢复传输，而是在网络暂时停止传输时，仍然给后面的解码器和播放任务提供数据
 static RingbufHandle_t mp3_ring = NULL;
 
 bool mp3_buffer_init()

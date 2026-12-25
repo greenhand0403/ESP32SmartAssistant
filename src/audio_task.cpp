@@ -18,6 +18,7 @@ static void send_block(const PcmBlock &block)
     while (!pcm_send_block(block, portMAX_DELAY))
         vTaskDelay(1);
 }
+// 解码输入窗口，每次从 MP3 Ring Buffer 中取 4K 的数据解码成 PCM 来播放
 static constexpr size_t MP3_INPUT_BYTES = 4096;
 static constexpr size_t MP3_OUTPUT_SAMPLES = 1152 * 2;
 static void print_audio_memory(const char *tag)

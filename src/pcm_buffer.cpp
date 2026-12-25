@@ -11,7 +11,7 @@ bool pcm_buffer_init()
 
     return pcm_ring != NULL;
 }
-
+// 网络音频数据解码后，存入PCM Ring Buffer，然后由 play_task 驱动 I2S DMA 将数据搬运到功放芯片
 bool pcm_send_block(const PcmBlock &block, TickType_t wait)
 {
     // Send 将结构体内容复制到 Ring Buffer。
