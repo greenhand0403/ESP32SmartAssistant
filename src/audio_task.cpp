@@ -31,7 +31,11 @@ static void print_audio_memory(const char *tag)
 }
 // 是否解码输出到 PCM 缓冲用于后续播放，false时可以隔离后级播放链路和前级网络传输任务
 static constexpr bool OUTPUT_PCM = true;
-
+// 预缓冲：在第一完整压缩帧之后开始计时
+static constexpr UBaseType_t MP3_PREFILL_BLOCKS = 8; // 对照 0/8/12
+static constexpr uint32_t MP3_PREFILL_WAIT_MS = 3000;
+static_assert(MP3_PREFILL_BLOCKS <= MP3_RING_BLOCKS,
+              "prefill exceeds ring capacity");
 struct NetMp3Source
 {
     Mp3Block pending = {};
@@ -41,15 +45,15 @@ struct NetMp3Source
 
     // 为 decoder 输入窗补数据。可能跨多个 MP3 Ring Buffer 块。
     // 保留只用了一部分的 pending，避免丢失后半块。
-    bool fill(uint8_t *input, size_t &valid, size_t capacity)
+    bool fill(uint8_t *input, size_t &valid, size_t target)
     {
-        while (valid < capacity && !eof)
+        while (valid < target && !eof)
         {
             if (offset < pending.bytes)
             {
                 size_t n = pending.bytes - offset;
-                if (n > capacity - valid)
-                    n = capacity - valid;
+                if (n > target - valid)
+                    n = target - valid;
 
                 memcpy(input + valid, pending.data + offset, n);
                 valid += n;
@@ -98,7 +102,25 @@ struct NetMp3Source
         }
     }
 };
+// 只对固定测试格式识别完整帧
+static size_t test_mp3_frame_bytes(const uint8_t *h)
+{
+    // 仅支持本阶段固定测试格式，不是通用 MP3 parser。
+    if (h[0] != 0xff || (h[1] & 0xe0) != 0xe0)
+        return 0;
+    if (((h[1] >> 3) & 3) != 2) // MPEG-2
+        return 0;
+    if (((h[1] >> 1) & 3) != 1) // Layer III
+        return 0;
+    if (((h[2] >> 4) & 15) != 4) // MPEG-2 L3: 32 kbps
+        return 0;
+    if (((h[2] >> 2) & 3) != 2) // MPEG-2: 16 kHz
+        return 0;
+    if ((h[3] >> 6) != 3) // mono
+        return 0;
 
+    return 144 + ((h[2] >> 1) & 1); // padding
+}
 static bool decode_mp3(NetMp3Source &source,
                        uint8_t *input, int16_t *decoded)
 {
@@ -110,15 +132,50 @@ static bool decode_mp3(NetMp3Source &source,
 
     while (1)
     {
-        if (!source.fill(input, valid, MP3_INPUT_BYTES))
+        //  不同格式的音频压缩帧不一样，尝试获取对应的压缩帧大小 用于后续解码，不再是预设一个 4096
+        // 注意，这并不是说网络每次只需要下载 144 B(mp3格式一个完整帧大小)。NET 仍然按照 1024 B 的压缩数据块向 AUDIO 供给，变化的是解码器开始工作的条件
+        if (!source.fill(input, valid, 4))
         {
             Serial.println("[AUDIO] Network source failed");
             return false;
         }
-
         if (valid == 0)
-            break; // 文件已读完，且输入窗没有剩余压缩数据
+            break; // 已读到 EOF：没有剩余数据
+        if (valid < 4)
+        {
+            Serial.println("[AUDIO] Truncated MP3 header");
+            return false;
+        }
 
+        size_t frame_bytes = test_mp3_frame_bytes(input);
+        if (frame_bytes == 0 || frame_bytes > MP3_INPUT_BYTES)
+        {
+            Serial.println("[AUDIO] Unsupported MP3 frame header");
+            return false;
+        }
+        if (!source.fill(input, valid, frame_bytes))
+        {
+            Serial.println("[AUDIO] Network source failed");
+            return false;
+        }
+        if (valid < frame_bytes)
+        {
+            Serial.println("[AUDIO] Truncated MP3 frame");
+            return false;
+        }
+        // 仅在起播前执行一次预缓存，此时 AUDIO 已持有第一完整帧及 pending 中的剩余字节，额外等待 MP3 Ring 积累 8 或 12 个块，分别约 2.048 s 或 3.072 s（满有效块时）
+        if (mp3_frames == 0 && MP3_PREFILL_BLOCKS > 0)
+        {
+            uint32_t start = millis();
+            while (mp3_waiting_blocks() < MP3_PREFILL_BLOCKS &&
+                   millis() - start < MP3_PREFILL_WAIT_MS)
+            {
+                vTaskDelay(1);
+            }
+            Serial.printf("[AUDIO] MP3 prefill=%u wait=%lu ms\n",
+                          (unsigned)mp3_waiting_blocks(),
+                          (unsigned long)(millis() - start));
+        }
         // 本实验使用已去除 ID3/Xing 的完整本地测试 MP3，
         // 每次循环都应从下一完整压缩帧的同步字开始。
         if (MP3FindSyncWord(input, (int)valid) != 0)
@@ -235,16 +292,6 @@ static bool play_network_mp3()
         // 先准备好 decoder，再启动网络，避免初始化失败后无人消费。
         if (net_request_mp3())
         {
-            // 调整压缩音频预缓冲，测试MP3缓冲块
-            // const UBaseType_t prefill = 8;
-            // uint32_t start = millis();
-            // while (mp3_waiting_blocks() < prefill &&
-            //        millis() - start < 5000)
-            // {
-            //     vTaskDelay(1);
-            // }
-            // Serial.printf("[AUDIO] MP3 prefill=%u blocks\n",
-            //               (unsigned)mp3_waiting_blocks());
 
             NetMp3Source source;
             ok = decode_mp3(source, input, decoded);

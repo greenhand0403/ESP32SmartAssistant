@@ -18,6 +18,12 @@ static constexpr uint32_t DMA_COUNT = 8;
 static constexpr uint32_t DMA_FRAMES = 128;
 
 static TaskHandle_t play_handle = NULL;
+// 统计起播与播放中断，并增加简单重新缓冲
+static constexpr bool ENABLE_REBUFFER = true;
+static constexpr UBaseType_t PCM_RESUME_BLOCKS = 12;
+static constexpr uint32_t PCM_RESUME_WAIT_MS = 300;
+static_assert(PCM_RESUME_BLOCKS <= PCM_RING_BLOCKS,
+              "resume exceeds ring capacity");
 
 static bool speaker_init()
 {
@@ -89,49 +95,58 @@ static bool write_pcm(const int16_t *samples, size_t bytes)
 
 static bool play_stream()
 {
+    uint32_t session_start = millis();
     if (!audio_request_tone())
         return false;
-        
-    // 预缓冲，先产生6个PCM块之后再开始播
+
     const UBaseType_t prefill = 6;
     uint32_t start = millis();
     while (pcm_waiting_blocks() < prefill &&
            millis() - start < 500)
-    {
-        vTaskDelay(1); // 让 AUDIO 执行，绝不能在高优先级任务中忙等
-    }
+        vTaskDelay(1);
     Serial.printf("[PLAY] Prefill: %u blocks\n",
                   (unsigned)pcm_waiting_blocks());
 
     PcmBlock block = {};
     int16_t silence[PCM_BLOCK_FRAMES * PCM_CHANNELS] = {};
     bool ok = true;
+    bool started = false;
+    bool starving = false;
     uint32_t consumed_frames = 0;
+    uint32_t startup_ms = 0;
+    uint32_t startup_timeouts = 0;
+    uint32_t mid_timeouts = 0;
+    uint32_t starvation_events = 0;
+    uint32_t rebuffer_wait_ms = 0;
     uint32_t last_log = millis();
 
-    uint32_t receive_timeouts = 0; // 空缓冲统计
     while (1)
     {
-        // if (!pcm_receive_block(block, portMAX_DELAY))
-        //     continue;
-        // 统计空缓冲
         if (!pcm_receive_block(block, pdMS_TO_TICKS(10)))
         {
-            ++receive_timeouts;
+            if (!started)
+                ++startup_timeouts;
+            else if (ok)
+            {
+                ++mid_timeouts;
+                if (!starving)
+                {
+                    starving = true;
+                    ++starvation_events;
+                    Serial.println("[PLAY] Starvation");
+                }
+            }
             continue;
         }
-        // 告知消费者本次数据流到此结束
+
         if (block.frames == 0)
-            break; // 到达 EOF，而不是检测队列为空
-            
-        // 处理生产者出错的情况
+            break;
         if (block.frames == PCM_STREAM_ERROR)
         {
             Serial.println("[PLAY] Producer reported error");
             ok = false;
-            continue; // 仍然接收 EOF，保持下一次播放时缓冲区为空
+            continue;
         }
-
         if (block.frames > PCM_BLOCK_FRAMES)
         {
             ok = false;
@@ -140,11 +155,39 @@ static bool play_stream()
 
         if (ok)
         {
+            // 已复制到局部 block，Ring 中对应 item 已归还。
+            // 仅在实际缺数据后等待下一批 PCM，禁止忙等待。
+            if (starving)
+            {
+                if (ENABLE_REBUFFER)
+                {
+                    uint32_t t = millis();
+                    while (pcm_waiting_blocks() < PCM_RESUME_BLOCKS &&
+                           millis() - t < PCM_RESUME_WAIT_MS)
+                        vTaskDelay(1);
+
+                    rebuffer_wait_ms += millis() - t;
+                    Serial.printf("[PLAY] Rebuffer wait=%lu ms blocks=%u\n",
+                                  (unsigned long)(millis() - t),
+                                  (unsigned)pcm_waiting_blocks());
+                }
+                starving = false;
+            }
+
             size_t bytes = block.frames * PCM_CHANNELS * sizeof(int16_t);
             if (!write_pcm(block.samples, bytes))
                 ok = false;
             else
+            {
                 consumed_frames += block.frames;
+                if (!started)
+                {
+                    started = true;
+                    startup_ms = millis() - session_start;
+                    Serial.printf("[PLAY] First PCM submitted=%lu ms\n",
+                                  (unsigned long)startup_ms);
+                }
+            }
         }
 
         if (millis() - last_log >= 500)
@@ -155,23 +198,24 @@ static bool play_stream()
         }
     }
 
-    // 即使 I2S 写入异常，也读完剩余数据直至 EOF，避免生产者
-    // 永远卡在满缓冲区；返回失败后由外层清空 DMA、报告 APP。
+    Serial.printf("[PLAY] started=%d startup_ms=%u startup_timeouts=%u "
+                  "mid_timeouts=%u starvation_events=%u rebuffer_ms=%u "
+                  "submitted_frames=%u\n",
+                  (int)started, (unsigned)startup_ms,
+                  (unsigned)startup_timeouts, (unsigned)mid_timeouts,
+                  (unsigned)starvation_events, (unsigned)rebuffer_wait_ms,
+                  (unsigned)consumed_frames);
+
+    // 不论播放失败与否，都已消费到 EOF，保留原错误恢复。
     if (!ok)
         return false;
 
-    Serial.printf("[PLAY] Receive timeouts: %u\n",
-                  (unsigned)receive_timeouts);
-
-    // 沿用阶段二的 80 ms 静音尾，等待有效音频离开 DMA。
     for (int i = 0; i < 8; ++i)
     {
         if (!write_pcm(silence, sizeof(silence)))
             return false;
     }
-
-    Serial.printf("[PLAY] Played frames: %u\n",
-                  (unsigned)consumed_frames);
+    Serial.printf("[PLAY] Played frames: %u\n", (unsigned)consumed_frames);
     return true;
 }
 

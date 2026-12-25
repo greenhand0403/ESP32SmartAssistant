@@ -12,6 +12,19 @@ static TaskHandle_t net_handle = NULL;
 static constexpr uint32_t NET_NO_DATA_MS = 10000;
 static constexpr uint32_t NET_TEST_DELAY_MS = 0; // 人为降低压缩数据供给速度，用于弱网测试
 static constexpr int NET_MAX_FILE = 8 * 1024 * 1024;
+// 用于弱网重试，请求失败有 3次重试
+enum class NetResult
+{
+    Ok,
+    Retryable,
+    Fatal
+};
+static constexpr unsigned NET_MAX_ATTEMPTS = 3;
+static constexpr uint32_t NET_RETRY_DELAY_MS = 500;
+
+// 仅用于后面的可控故障注入，正常使用为 0。
+static constexpr unsigned NET_TEST_FAIL_FIRST_ATTEMPTS = 0;
+static constexpr size_t NET_TEST_FAIL_AFTER_BYTES = 0;
 
 static bool ensure_wifi()
 {
@@ -46,7 +59,7 @@ static void send_mp3(const Mp3Block &b)
 }
 
 // 只下载响应体。HTTPClient 负责连接和解析响应头。
-static bool download_body(HTTPClient &http)
+static NetResult download_body(HTTPClient &http, size_t &published)
 {
     const char *headers[] = {"Transfer-Encoding", "Content-Encoding"};
     http.collectHeaders(headers, 2);
@@ -79,20 +92,22 @@ static bool download_body(HTTPClient &http)
     if (code != HTTP_CODE_OK)
     {
         Serial.printf("[NET] HTTP request failed: %d\n", code);
-        return false;
+        return (code == -11 || code == 502 || code == 503 || code == 504)
+                   ? NetResult::Retryable
+                   : NetResult::Fatal;
     }
 
     if (length <= 0)
     {
         Serial.println("[NET] Invalid Content-Length");
-        return false;
+        return NetResult::Fatal;
     }
 
     if (length > NET_MAX_FILE)
     {
         Serial.printf("[NET] File too large: %d > %d\n",
                       length, NET_MAX_FILE);
-        return false;
+        return NetResult::Fatal;
     }
 
     // 本阶段只处理已知 Content-Length 的 identity 响应体。
@@ -103,12 +118,12 @@ static bool download_body(HTTPClient &http)
         (encoding.length() && !encoding.equalsIgnoreCase("identity")))
     {
         Serial.println("[NET] Unsupported HTTP body encoding");
-        return false;
+        return NetResult::Fatal;
     }
 
     WiFiClient *stream = http.getStreamPtr();
     if (!stream)
-        return false;
+        return NetResult::Fatal;
 
     Mp3Block block = {};
     int remaining = length;
@@ -139,31 +154,39 @@ static bool download_body(HTTPClient &http)
 
                 block.bytes += n;
                 remaining -= n;
-
+                // 接收到的有效数据块发到 MP3 Ring Buffer 缓冲区
                 if (block.bytes == MP3_BLOCK_BYTES || remaining == 0)
                 {
                     send_mp3(block);
+                    published += block.bytes; // 已正式交给下游的数据
                     block.bytes = 0;
 
-                    // 模拟有效供给速度下降，仅在实验 5.5 改。
+                    if (NET_TEST_FAIL_AFTER_BYTES != 0 &&
+                        published >= NET_TEST_FAIL_AFTER_BYTES)
+                    {
+                        Serial.println("[NET] Injected body failure");
+                        return NetResult::Retryable;
+                    }
+
                     if (NET_TEST_DELAY_MS > 0)
                         vTaskDelay(pdMS_TO_TICKS(NET_TEST_DELAY_MS));
 
-                    // Ring Buffer 满造成的背压并不代表服务器断流。
                     last_data = millis();
                 }
             }
         }
         else if (!http.connected())
         {
+            // 提前断开，则重试
             Serial.printf("[%lu][NET] Disconnected before Content-Length reached wifi=%d\n", (unsigned long)millis(), (int)WiFi.status());
-            return false;
+            return NetResult::Retryable;
         }
 
         if (millis() - last_data >= NET_NO_DATA_MS)
         {
+            // 长时间未收到数据，则重试
             Serial.printf("[%lu][NET] No data timeout wifi=%d\n", (unsigned long)millis(), (int)WiFi.status());
-            return false;
+            return NetResult::Retryable;
         }
 
         if (millis() - last_log >= 1000)
@@ -180,10 +203,10 @@ static bool download_body(HTTPClient &http)
         if (available <= 0 || n <= 0)
             vTaskDelay(1);
     }
-
+    // 正常接收完成
     Serial.printf("[NET] complete=%d B, elapsed=%u ms, max gap~%u ms\n",
                   length, (unsigned)(millis() - start), (unsigned)max_gap);
-    return true;
+    return NetResult::Ok;
 }
 
 static bool ensure_clock()
@@ -208,21 +231,13 @@ static bool ensure_clock()
                   (int)ok, (unsigned long)(millis() - start));
     return ok;
 }
-
-static bool download_mp3()
+// 单次下载音频
+static NetResult download_once(size_t &published)
 {
     if (!ensure_wifi())
-        return false;
-    // 同步时间
+        return NetResult::Retryable;
     if (!ensure_clock())
-        return false;
-    // HTTP
-    // WiFiClient client;
-    // HTTPClient http;
-    // if (!http.begin(client, NET_MP3_URL))
-    //     return false;
-    // HTTPS
-    // WiFi 成功后，在 NET 上执行一次：
+        return NetResult::Retryable;
 
     WiFiClientSecure client;
     client.setCACert(NET_ROOT_CA);
@@ -230,14 +245,46 @@ static bool download_mp3()
     if (!http.begin(client, NET_MP3_URL))
     {
         Serial.println("[NET] HTTP begin failed");
-        return false;
+        return NetResult::Fatal;
     }
-    // 下载音乐文件
-    bool ok = download_body(http);
-    http.end();
-    return ok;
-}
 
+    NetResult result = download_body(http, published);
+    http.end();
+    return result;
+}
+// 调用单次下载音频函数，有重试逻辑
+static bool download_mp3()
+{
+    for (unsigned i = 1; i <= NET_MAX_ATTEMPTS; ++i)
+    {
+        size_t published = 0;
+        Serial.printf("[NET] Attempt %u/%u\n", i, NET_MAX_ATTEMPTS);
+
+        NetResult result;
+        if (i <= NET_TEST_FAIL_FIRST_ATTEMPTS)
+        {
+            Serial.println("[NET] Injected start failure");
+            result = NetResult::Retryable;
+        }
+        else
+        {
+            result = download_once(published);
+        }
+
+        if (result == NetResult::Ok)
+            return true;
+
+        Serial.printf("[NET] Attempt failed result=%d published=%u\n",
+                      (int)result, (unsigned)published);
+
+        if (result != NetResult::Retryable ||
+            published != 0 || i == NET_MAX_ATTEMPTS)
+            return false;
+
+        vTaskDelay(pdMS_TO_TICKS(NET_RETRY_DELAY_MS));
+    }
+    return false;
+}
 static void net_task(void *pvParameters)
 {
     while (1)
