@@ -28,7 +28,7 @@ static void print_audio_memory(const char *tag)
         (unsigned)uxTaskGetStackHighWaterMark(NULL),
         (unsigned)ESP.getFreeHeap());
 }
-
+// 是否解码输出到 PCM 缓冲用于后续播放，false时可以隔离后级播放链路和前级网络传输任务
 static constexpr bool OUTPUT_PCM = true;
 
 struct NetMp3Source

@@ -4,8 +4,8 @@
 
 constexpr uint32_t PCM_SAMPLE_RATE = 16000;
 constexpr uint32_t PCM_CHANNELS = 2;
-constexpr uint32_t PCM_BLOCK_FRAMES = 160;
-constexpr uint32_t PCM_RING_BLOCKS = 24;
+constexpr uint32_t PCM_BLOCK_FRAMES = 160;// PCM是16kHz的，所以160帧恰好代表10ms
+constexpr uint32_t PCM_RING_BLOCKS = 24;// 缓冲块，总共缓冲24*10=240ms
 constexpr uint16_t PCM_STREAM_ERROR = UINT16_MAX; // 告知消费者本次会话处理失败
 
 struct PcmBlock

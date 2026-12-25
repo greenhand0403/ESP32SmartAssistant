@@ -10,10 +10,43 @@
 #include "mp3_buffer.h"
 #include "net_task.h"
 
+static void wifi_event(WiFiEvent_t event,
+                       WiFiEventInfo_t info)
+{
+    switch (event)
+    {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+        Serial.printf("[%lu][WIFI] STA connected\n",
+                      millis());
+        break;
+
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+        Serial.printf("[%lu][WIFI] Got IP\n",
+                      millis());
+        break;
+
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+        Serial.printf("[%lu][WIFI] Disconnected reason=%u\n",
+                      millis(),
+                      (unsigned)info.wifi_sta_disconnected.reason);
+        break;
+
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+        Serial.printf("[%lu][WIFI] Lost IP\n",
+                      millis());
+        break;
+
+    default:
+        break;
+    }
+}
+
 void setup()
 {
     Serial.begin(115200);
     delay(500);
+
+    WiFi.onEvent(wifi_event);
 
     WiFi.mode(WIFI_STA);
     WiFi.begin(NET_WIFI_SSID, NET_WIFI_PASSWORD);

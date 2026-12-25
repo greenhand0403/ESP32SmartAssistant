@@ -15,6 +15,10 @@ static constexpr int NET_MAX_FILE = 512 * 1024;
 
 static bool ensure_wifi()
 {
+    Serial.printf("[%lu][NET] WiFi check status=%d RSSI=%d IP=%s\n",
+                  (unsigned long)millis(), (int)WiFi.status(),
+                  (int)WiFi.RSSI(), WiFi.localIP().toString().c_str());
+
     if (WiFi.status() == WL_CONNECTED)
         return true;
 
@@ -26,7 +30,7 @@ static bool ensure_wifi()
     {
         if (millis() - start >= 15000)
         {
-            Serial.println("[NET] WiFi timeout");
+            Serial.printf("[NET] WiFi timeout check status=%d\n",(int)WiFi.status());
             return false;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
@@ -50,10 +54,27 @@ static bool download_body(HTTPClient &http)
     http.setReuse(false);
     http.setConnectTimeout(5000);
     http.setTimeout(5000);
+    uint32_t get_start = millis();
 
+    Serial.printf("[%lu][NET] GET begin\n", millis());
     int code = http.GET();
     int length = http.getSize();
-    Serial.printf("[NET] HTTP=%d length=%d\n", code, length);
+    
+    Serial.printf(
+        "[%lu][NET] HTTP=%d length=%d "
+        "GET elapsed=%lu ms wifi=%d RSSI=%d\n",
+        millis(),
+        code,
+        length,
+        millis() - get_start,
+        (int)WiFi.status(),
+        (int)WiFi.RSSI());
+
+    if (code < 0)
+    {
+        Serial.printf("[NET] GET error=%s\n",
+                      HTTPClient::errorToString(code).c_str());
+    }
 
     if (code != HTTP_CODE_OK || length <= 0 || length > NET_MAX_FILE)
         return false;
@@ -83,6 +104,7 @@ static bool download_body(HTTPClient &http)
     while (remaining > 0)
     {
         int available = stream->available();
+        int n = -999;
         if (available > 0)
         {
             size_t want = MP3_BLOCK_BYTES - block.bytes;
@@ -91,7 +113,7 @@ static bool download_body(HTTPClient &http)
             if ((int)want > remaining)
                 want = remaining;
 
-            int n = stream->read(block.data + block.bytes, want);
+            n = stream->read(block.data + block.bytes, want);
             if (n > 0)
             {
                 uint32_t gap = millis() - last_data;
@@ -118,25 +140,28 @@ static bool download_body(HTTPClient &http)
         }
         else if (!http.connected())
         {
-            Serial.println("[NET] Disconnected before Content-Length reached");
+            Serial.printf("[%lu][NET] Disconnected before Content-Length reached wifi=%d\n", (unsigned long)millis(), (int)WiFi.status());
             return false;
         }
 
         if (millis() - last_data >= NET_NO_DATA_MS)
         {
-            Serial.println("[NET] No data timeout");
+            Serial.printf("[%lu][NET] No data timeout wifi=%d\n", (unsigned long)millis(), (int)WiFi.status());
             return false;
         }
 
         if (millis() - last_log >= 1000)
         {
             last_log = millis();
-            Serial.printf("[NET] rx=%d/%d ring=%u blocks\n",
-                          length - remaining, length, (unsigned)mp3_waiting_blocks());
+            Serial.printf("[%lu][NET] rx=%d/%d ring=%u avail=%d read=%d conn=%d wifi=%d RSSI=%d noData=%lu ms pending=%u\n",
+                          (unsigned long)millis(), length - remaining, length,
+                          (unsigned)mp3_waiting_blocks(), available, n,
+                          (int)http.connected(), (int)WiFi.status(), (int)WiFi.RSSI(),
+                          (unsigned long)(millis() - last_data), (unsigned)block.bytes);
         }
 
-        // available=0 时必须让出 CPU；此处也给低优先级任务让路。
-        if (available <= 0)
+        // available=0 时表示此刻没有可读字节，必须让出 CPU；此处也给低优先级任务让路。
+        if (available <= 0 || n <= 0)
             vTaskDelay(1);
     }
 
@@ -149,25 +174,25 @@ static bool download_mp3()
 {
     if (!ensure_wifi())
         return false;
-
-    WiFiClient client;
-    HTTPClient http;
-    if (!http.begin(client, NET_MP3_URL))
-        return false;
-
-    // WiFi 成功后，在 NET 上执行一次：
-    // configTime(0, 0, "pool.ntp.org");
-    // uint32_t t0 = millis();
-    // while (time(nullptr) < 1700000000 && millis() - t0 < 15000)
-    //     vTaskDelay(pdMS_TO_TICKS(200));
-    // if (time(nullptr) < 1700000000)
-    //     return false; // 位于 download_mp3() 内，外层会送 ERROR+EOF
-
-    // WiFiClientSecure client;
-    // client.setCACert(NET_ROOT_CA);
+    // HTTP
+    // WiFiClient client;
     // HTTPClient http;
     // if (!http.begin(client, NET_MP3_URL))
     //     return false;
+    // HTTPS
+    // WiFi 成功后，在 NET 上执行一次：
+    configTime(0, 0, "pool.ntp.org");
+    uint32_t t0 = millis();
+    while (time(nullptr) < 1700000000 && millis() - t0 < 15000)
+        vTaskDelay(pdMS_TO_TICKS(200));
+    if (time(nullptr) < 1700000000)
+        return false; // 位于 download_mp3() 内，外层会送 ERROR+EOF
+
+    WiFiClientSecure client;
+    client.setCACert(NET_ROOT_CA);
+    HTTPClient http;
+    if (!http.begin(client, NET_MP3_URL))
+        return false;
     // 下载音乐文件
     bool ok = download_body(http);
     http.end();
