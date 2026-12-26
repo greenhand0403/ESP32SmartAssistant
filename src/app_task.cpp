@@ -3,13 +3,18 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "play_task.h"
+#include "record_task.h"
+
 enum AppState
 {
     STATE_IDLE,
-    STATE_PLAYING
+    STATE_PLAYING,
+    STATE_RECORDING,
+    STATE_RECOGNIZING
 };
 
 static QueueHandle_t app_event_queue = NULL;
+static constexpr bool TEST_RECORD = true;
 
 static void app_task(void *pvParameters)
 {
@@ -27,18 +32,47 @@ static void app_task(void *pvParameters)
             case STATE_IDLE:
                 if (event == EVENT_BUTTON_PRESS)
                 {
-                    if (play_request_tone())
+                    if (TEST_RECORD)
                     {
-                        state = STATE_PLAYING;
-                        Serial.println("[APP] Playing");
+                        if (record_request())
+                        {
+                            state = STATE_RECORDING;
+                            Serial.println("[APP] Recording");
+                        }
+                        else
+                            Serial.println("[APP] Record request failed");
                     }
                     else
                     {
-                        Serial.println("[APP] Play request failed");
+                        if (play_request_tone())
+                        {
+                            state = STATE_PLAYING;
+                            Serial.println("[APP] Playing");
+                        }
+                        else
+                            Serial.println("[APP] Play request failed");
                     }
                 }
                 break;
-
+            case STATE_RECORDING:
+                if (event == EVENT_REC_READY)
+                {
+                    state = STATE_RECOGNIZING;
+                    Serial.println("[APP] Recognizing");
+                }
+                else if (event == EVENT_REC_FINISHED || event == EVENT_REC_FAILED)
+                {
+                    state = STATE_IDLE;
+                    Serial.println("[APP] IDLE");
+                }
+                break;
+            case STATE_RECOGNIZING:
+                if (event == EVENT_ASR_FINISHED || event == EVENT_ASR_FAILED)
+                {
+                    state = STATE_IDLE;
+                    Serial.println("[APP] IDLE");
+                }
+                break;
             case STATE_PLAYING:
                 if (event == EVENT_PLAY_FINISHED ||
                     event == EVENT_PLAY_FAILED)

@@ -14,6 +14,8 @@
 APP：选择工作模式、发出请求、处理成功/失败事件，不搬运音频数据。
 ~~~
 
+![系统框图](stage-6.png)
+
 本阶段先固定录音 2 秒、录完再上传，刻意把麦克风和网络问题分开。最后再理解实时录音 Ring 的改造，暂不做唤醒词、VAD、LLM、TTS 或回声消除。
 
 | 实验 | 新增/修改 | 验收 |
@@ -182,6 +184,16 @@ static void mic_probe()
 
 验收后删除 setup() 中的 mic_probe() 调用（函数也可删除），保持 MIC_RATE=16000。
 
+测试日志如下：
+```
+[MIC] frames=4000 ms=500 slot0=[-134,263] rms=48.4 slot1=[0,0] rms=0.0
+[MIC] frames=4000 ms=499 slot0=[-63,65] rms=11.9 slot1=[0,0] rms=0.0
+[MIC] frames=4000 ms=500 slot0=[-327,346] rms=39.2 slot1=[0,0] rms=0.0
+[MIC] frames=4000 ms=500 slot0=[-202,214] rms=44.9 slot1=[0,0] rms=0.0
+[MIC] frames=4000 ms=500 slot0=[-205,262] rms=41.5 slot1=[0,0] rms=0.0
+[MIC] frames=4000 ms=500 slot0=[-204,273] rms=43.4 slot1=[0,0] rms=0.0
+```
+
 ## 3. 实验 6.3：独立 REC 任务，固定时长录音
 
 为什么新增 record_task 而非把采集堆进 audio_task？后者现在是 MP3 解码器，REC 是实时硬件生产者。先分离职责，以后也可以合并为音频输入/处理子模块。REC 优先级 5，栈 4096 B、Core 1，与 AUDIO 同级，但 APP 保证两种会话不同时运行。不要改变 PLAY/NET/APP/INPUT 的优先级。
@@ -335,6 +347,15 @@ case STATE_RECORDING:
 ~~~
 高优先级 REC 可能先打印 Start 再出现 APP Recording，属于正常抢占。连续按键至少 5 次，录音有始有终，闲时不占采集 DMA，heap 无持续下降。
 
+测试日志如下：
+```
+[INPUT] Button pressed
+[REC] Start heap=192080
+[APP] Recording
+[REC] samples=32000 bytes=64000 elapsed=2000 ms min=-816 max=1051 rms=77.3
+[REC] Finish ok=1 heap=191788 stackMin=792
+[APP] IDLE
+```
 ## 4. 实验 6.4：把 PCM 听出来（WAV 只用于验证）
 
 只看 RMS 无法确认语音音质。暂时不写 Flash，也不启动网络上传。用标记化串口十六进制导出，便于从已有 PlatformIO Monitor 复制日志到电脑；115200 波特率输出 128000 个 hex 字符至少约 11 秒（还有标记、换行），因此必须放在录音结束之后。它不是实时传输协议。
@@ -404,6 +425,8 @@ print(f"{len(pcm)} B, {len(pcm)/2/rate:.3f} s, {rate} Hz")
 
 如果录音播放速度不对，首先检查实际采样率和 WAV rate；不要用修改音量去补救。通过后注释 dump_pcm 调用，释放串口带宽。
 
+将ESP32串口打印的PCM数据保存为txt文件后，用Python脚本生成wav文件，最后验证完毕，电脑端正常播放 wav ，确实是刚才录制的2秒声音
+
 ## 5. 实验 6.5：先在电脑做 ASR 基线
 
 使用讯飞开放平台的[语音听写（流式版）WebAPI 文档](https://static.xfyun.cn/doc/asr/voicedictation/API.html)所附 Python 示例，选择你自己已开通的 IAT 服务，填本地 APPID/APIKey/APISecret，音频路径指向本次 rec.pcm。注意是 /v2/iat 的接口，不是星火 LLM，也不是实时长音频转写接口。使用 wss://iat-api.xfyun.cn/v2/iat 和 TLS 证书验证；如果控制台要求其他域名，host、签名、连接三处都要一致。
@@ -416,6 +439,22 @@ print(f"{len(pcm)} B, {len(pcm)/2/rate:.3f} s, {rate} Hz")
 - 音频仅用于你授权的测试；API 密钥、签名 URL、用户录音、识别私密文本不要推送到公开仓库。使用本地配置，确认 git status。
 
 电脑先识别成功一次，然后才能进行 ESP32 WSS。电脑失败时不要先改 ESP32 代码；按服务返回错误码查鉴权、日期、格式、配额。若没有 IAT 权限，可以先停在 6.4，离线音频部分仍然完成。
+
+测试情况，可以用电脑端python调用讯飞语音识别服务
+```
+sid:iat000d720a@xxxxx call success!,data is:[{"bg": 0, "cw": [{"ng": "0.00", "sc": 0,
+ "w": "开始", "wb": 0, "wp": "n", "lg": "taiyuan", "ph": "", "wc": 1, "we": 0}]}, {"bg": 0, "cw": [{
+"lg": "taiyuan", "ng": "0.00", "w": "录音", "wb": 0, "wc": 1, "we": 0, "ph": "", "sc": 0, "wp": "n"}
+]}, {"bg": 0, "cw": [{"ng": "0.00", "ph": "", "sc": 0, "w": "，", "wb": 0, "wc": 0, "we": 0, "wp": "
+p"}]}, {"bg": 0, "cw": [{"ng": "0.00", "ph": "", "sc": 0, "wc": 1, "we": 0, "lg": "taiyuan", "w": "
+能", "wb": 0, "wp": "n"}]}, {"bg": 0, "cw": [{"ng": "0.00", "ph": "", "wb": 0, "we": 0, "wp": "n", "
+lg": "taiyuan", "sc": 0, "w": "听到", "wc": 1}]}, {"bg": 0, "cw": [{"lg": "taiyuan", "ph": "", "w":
+"吗", "wb": 0, "ng": "0.00", "sc": 0, "wc": 1, "we": 0, "wp": "n"}]}]
+sid:iat000d720a@xxxxx call success!,data is:[{"bg": 0, "cw": [{"sc": 0, "w": "？"}],
+"ver": "1.3.2.9.6.63"}]
+### closed ###
+0:00:01.850894
+```
 
 ## 6. 实验 6.6：编写 ASR 客户端（不是新的网络任务）
 
@@ -743,6 +782,39 @@ case STATE_RECOGNIZING:
 [NET] ASR done=1 heap=... stackMin=...
 [APP] IDLE
 ~~~
+
+实测日志如下：
+```
+[INPUT] Button pressed
+[REC] Start heap=188228
+[APP] Recording
+[REC] samples=32000 bytes=64000 elapsed=2001 ms min=-1986 max=1592 rms=237.7
+[19922][NET] WiFi check status=255 RSSI=0 IP=0.0.0.0
+[APP] Recognizing
+[22349][WIFI] STA connected
+[22405][WIFI] Got IP
+[NET] IP=10.241.6.150
+[NET] NTP begin
+[NET] NTP ok=1 elapsed=4202 ms
+[ASR] WSS begin heap=75452
+[ 27024][E][ssl_client.cpp:37] _handle_error(): [start_ssl_client():264]: (-32512) SSL - Memory allocation failed
+[ 27025][E][WiFiClientSecure.cpp:144] connect(): start_ssl_client: -32512
+[ 27033][E][WiFiClient.cpp:313] setSocketOption(): fail on 0, errno: 9, "Bad file number"
+[ASR] WSS connect failed
+[NET] ASR done=0 heap=139188 stackMin=2820
+[APP] IDLE
+[INPUT] Button pressed
+[REC] Start heap=139360
+[REC] Finish ok=0 heap=139360 stackMin=924
+[APP] Recording
+[APP] IDLE
+[INPUT] Button pressed
+[REC] Start heap=139360
+[REC] Finish ok=0 heap=139360 stackMin=924
+[APP] Recording
+[APP] IDLE
+```
+
 6.7 验收时分别设置 ENABLE_ASR=false（录音独立）、true（录音上传）以及 TEST_RECORD=false（播放阶段五 MP3）。先单次成功，再连续 5 次，不要求弱网百分百成功，但每次失败都必须能重新按键。测试无 WiFi（最好在录音成功后关闭热点）、错误的本地 API 配置（只进行少量测试、不输出密钥）和正常恢复。不要绕开合法认证。
 
 ## 8. 实验 6.8：理解真正的流式录音与缓冲（选做，不阻塞本阶段）
@@ -759,6 +831,8 @@ REC: EOF -> NET: status=2 -> poll final -> APP IDLE
 设计 RecordBlock：uint16_t samples；int16_t pcm[640]；约定 samples=0 为 EOF，特殊值 0xffff 为 ERROR（或独立 kind）。40 ms 1280 B，8 块仅 10240 B 有效音频载荷，约 320ms。使用 xQueueCreate(8,sizeof(RecordBlock))（队列按值复制）或沿用阶段三 Ring 的 send/receive/return_item，不混用所有权。源头是实时物理时钟：播放端没数据可以等，采集端不能无限等空间，否则 DMA 仍在不断覆盖旧音频，这是与阶段五背压的核心区别。
 
 先不用云端，建一个 MOCK 消费者任务，以 40ms 为消耗节奏，收满 50 个块检查 32000 采样帧；再注入每块 100ms 消费时间，观察队列水位到满。生产者必须有限等待（例如 10ms），一旦送不进去，记 overflow 并结束本会话，不静默丢块、不假装完整录音。消费者仍需退出：用独立取消/失败事件或在消费者持续 drain 时依次发送 ERROR/EOF；绝不能依赖已经满的同一个队列无限阻塞地发送 ERROR。消费者失败也要通知 REC 停止并释放 DMA；待两个任务确认结束后才重置队列。测试中记录最大水位、录音帧数、出队帧数、溢出次数、取消与 EOF 以及内存。若做真实实时 WSS，NET 自动读取 RecordBlock，按协议节奏 send/poll；连接断开设置取消标志，REC 每块检查，APP 等双方结束才进入 IDLE。不要直接在 ISR 内做 JSON、Base64、网络调用。此处是设计/进阶实验，不宣称已实现或无丢帧；先以 6.7 的固定两秒 ASR 为必做验收。
+
+先不做这个拓展了，感觉好复杂。
 
 ## 9. 验收清单与排错
 
@@ -784,15 +858,34 @@ REC: EOF -> NET: status=2 -> poll final -> APP IDLE
 ## 10. 思考题（请实验完成后先自己回答，之后我再逐题批注）
 
 1. 为什么播放阶段的 I2S1 用 16-bit 双声道，而录音阶段的 I2S0 用 32-bit 双槽，却只输出单声道 PCM？哪部分才是有效语音？
+不知道啊，I2S1 和 I2S0 是 ESP32 上面的两个外设吗？还是只同一个 I2S 不同的引脚配置？
+
 2. MIC_RATE=16000、DMA_LEN=160、DMA_COUNT=8 的情况下 BCLK、DMA 每块字节数、每块音频时长、总缓存时长各是多少？DMA 和应用块必须相同吗？
+DMA 和应用块不必相同。
+
 3. mic_read_raw() 为什么不能忽略 bytes_read？为什么录音时无需再 vTaskDelay(10) 去人为维持 16kHz？
+不知道。
+
 4. 旧工程的 wavData 是不是 WAV 文件？8kHz 时 1280 B 表示多少毫秒？切换为 16kHz 为什么还必须调整协议 format？
+不是 WAV 文件，不知道。
+
 5. 为什么使用 64KB 堆缓冲而不是局部数组？为什么 NET 请求队列只传指针/长度，成功之后 REC 不能 free()？
+用局部数组的话占了太多栈空间。不知道
+
 6. NTP、HMAC、Base64、TLS 分别解决什么问题？Base64 是加密或音频压缩吗？
+NTP是用同步时间的，Base64是加密，TLS是长连接保持的协议。Base64是加密格式，不是音频压缩。
+
 7. WebSocket 的 status 0/1/2 和服务端 final 各代表什么？为什么上传失败不继续送给 LLM？为什么 APP 不应该直接调用 WSS？
+不知道。
+
 8. MP3 下载 Ring 满时可以阻塞网络生产者，录音 Ring 满时为什么不能无限等待？若 NET 卡 500ms、录音缓存仅 320ms，可能发生什么？怎样让双方都退出？
+不知道。
+
 9. STATE_RECORDING 与 STATE_RECOGNIZING 分开有什么意义？READY 后 NET 很快失败时如何保证 APP 事件顺序？
+录音状态、语音识别状态分开处理
+
 10. 怎样用电脑 WAV、电脑 IAT、ESP32 IAT 三个对照实验定位到底是采样、协议还是网络问题？
+用电脑端 python 程序去请求云服务的语音识别服务，对照 ESP32
 
 完成后将实验日志与代码提交 main，下一阶段进入文本对话 -> LLM -> TTS -> PCM 播放。先保留录音/识别/播放三个独立闭环再拼接。
 

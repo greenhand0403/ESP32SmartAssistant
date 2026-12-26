@@ -7,6 +7,9 @@
 #include "freertos/task.h"
 #include <WiFiClientSecure.h>
 #include <time.h>
+#include "asr_client.h"
+#include "app_task.h"
+#include "freertos/queue.h"
 
 static TaskHandle_t net_handle = NULL;
 static constexpr uint32_t NET_NO_DATA_MS = 10000;
@@ -25,6 +28,19 @@ static constexpr uint32_t NET_RETRY_DELAY_MS = 500;
 // 仅用于后面的可控故障注入，正常使用为 0。
 static constexpr unsigned NET_TEST_FAIL_FIRST_ATTEMPTS = 0;
 static constexpr size_t NET_TEST_FAIL_AFTER_BYTES = 0;
+// 用于语音识别
+enum class NetKind
+{
+    MP3,
+    ASR
+};
+struct NetJob
+{
+    NetKind kind;
+    int16_t *pcm;
+    size_t samples;
+};
+static QueueHandle_t net_jobs = nullptr;
 
 static bool ensure_wifi()
 {
@@ -35,6 +51,7 @@ static bool ensure_wifi()
     if (WiFi.status() == WL_CONNECTED)
         return true;
 
+    // 尝试重连 WiFi
     WiFi.mode(WIFI_STA);
     WiFi.begin(NET_WIFI_SSID, NET_WIFI_PASSWORD);
 
@@ -285,36 +302,67 @@ static bool download_mp3()
     }
     return false;
 }
-static void net_task(void *pvParameters)
+static void net_task(void *)
 {
-    while (1)
+    NetJob job;
+    while (true)
     {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        Serial.println("[NET] Start MP3 download");
-        bool ok = download_mp3();
-
-        Mp3Block marker = {};
-        if (!ok)
+        if (xQueueReceive(net_jobs, &job, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (job.kind == NetKind::MP3)
         {
-            marker.bytes = MP3_STREAM_ERROR;
+            Serial.println("[NET] Start MP3 download");
+            bool ok = download_mp3();
+            Mp3Block marker = {};
+            if (!ok)
+            {
+                marker.bytes = MP3_STREAM_ERROR;
+                send_mp3(marker);
+            }
+            marker.bytes = 0;
             send_mp3(marker);
+            Serial.printf("[NET] EOF ok=%d\n", (int)ok);
         }
-        marker.bytes = 0;
-        send_mp3(marker);
-        Serial.printf("[NET] EOF ok=%d\n", (int)ok);
+        else if (job.kind == NetKind::ASR)
+        {
+            String result;
+            bool ok = ensure_wifi() && ensure_clock() &&
+                      asr_recognize(job.pcm, job.samples, result);
+            free(job.pcm); // 不论鉴权、连接、识别成功还是失败
+            if (ok)
+                Serial.printf("[ASR] Text: %s\n", result.c_str());
+            Serial.printf("[NET] ASR done=%d heap=%u stackMin=%u\n",
+                          (int)ok, ESP.getFreeHeap(),
+                          (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+            AppEvent e = ok ? EVENT_ASR_FINISHED : EVENT_ASR_FAILED;
+            while (!app_post_event(e))
+                vTaskDelay(pdMS_TO_TICKS(10));
+        }
     }
 }
-
 bool net_task_init()
 {
-    return xTaskCreatePinnedToCore(
-               net_task, "NET", 8192, NULL, 4, &net_handle, 1) == pdPASS;
+    net_jobs = xQueueCreate(2, sizeof(NetJob));
+    if (!net_jobs)
+        return false;
+    if (xTaskCreatePinnedToCore(net_task, "NET", 8192, nullptr,
+                                4, &net_handle, 1) != pdPASS)
+    {
+        vQueueDelete(net_jobs);
+        net_jobs = nullptr;
+        return false;
+    }
+    return true;
 }
 
 bool net_request_mp3()
 {
-    if (!net_handle)
-        return false;
-    xTaskNotifyGive(net_handle);
-    return true;
+    NetJob job = {NetKind::MP3, nullptr, 0};
+    return net_jobs && xQueueSend(net_jobs, &job, 0) == pdTRUE;
+}
+bool net_request_asr(int16_t *pcm, size_t samples)
+{
+    NetJob job = {NetKind::ASR, pcm, samples};
+    return pcm && samples && net_jobs &&
+           xQueueSend(net_jobs, &job, 0) == pdTRUE;
 }

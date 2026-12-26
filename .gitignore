@@ -1,3 +1,5 @@
 .pio
 .vscode
 /include/net_config.h
+test/iat_ws_python3.py
+include/asr_config.h
